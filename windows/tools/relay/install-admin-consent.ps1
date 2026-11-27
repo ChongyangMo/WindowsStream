@@ -12,14 +12,13 @@ function Wait-AdminConsentAgent([string]$EventId) {
     throw 'UAC 会话代理未启动，请使用原来的 Windows 管理员账号登录后重试。'
 }
 
-function Install-AdminConsentRelay([string]$Folder) {
+function Install-AdminConsentRelay([string]$Folder, [string]$OwnerSid) {
     $name = 'WindowsStreamAdminConsent'
     $root = Join-Path (Split-Path -Parent (Split-Path -Parent $Folder)) 'consent'
     $source = Join-Path $Folder 'WindowsStreamHost.exe'
     $relayIni = Join-Path $Folder 'relay.ini'
     $connection = Read-RelaySection (Join-Path $Folder 'host.ini') 'connection'
     $relay = Read-RelaySection $relayIni 'relay'
-    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $normalPort = 0
     if ($connection.mode -ne 'listen' -or $connection.bind_host -ne '127.0.0.1' -or
         ![int]::TryParse($connection.port, [ref]$normalPort) -or $normalPort -lt 1 -or $normalPort -gt 65535 -or
@@ -45,7 +44,7 @@ fps=15
 bitrate_mbps=8
 
 [consent]
-user_sid=$owner
+user_sid=$OwnerSid
 event_id=$eventId
 "@
     $null = New-Item -ItemType Directory -Path $root -Force
@@ -56,6 +55,7 @@ event_id=$eventId
     if ($service -and ($service.PathName -ne $command -or $service.StartName -notin @('LocalSystem', 'NT AUTHORITY\SYSTEM'))) {
         throw '同名 UAC 中转服务来自其他位置。'
     }
+    if ($service -and $service.StartMode -ne 'Manual') { Set-Service -Name $name -StartupType Manual }
     $sameExe = (Test-Path -LiteralPath $exe -PathType Leaf) -and
         (Get-FileHash -LiteralPath $exe).Hash -eq (Get-FileHash -LiteralPath $source).Hash
     $sameIni = (Test-Path -LiteralPath $ini -PathType Leaf) -and
@@ -89,7 +89,7 @@ event_id=$eventId
                 Name = $name
                 DisplayName = 'WindowsStream 管理员版 UAC'
                 BinaryPathName = $command
-                StartupType = 'Automatic'
+                StartupType = 'Manual'
                 Description = '在已配对的测试机上转发 Windows UAC 确认窗口'
             }
             New-Service @properties | Out-Null

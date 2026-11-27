@@ -37,5 +37,6 @@ private:
     UINT taskbarCreated_ = 0;
     bool exiting_ = false;
     bool endingSession_ = false;
+    bool elevationPending_ = false;
     bool updateHandoff_ = false;
 };

@@ -64,12 +64,12 @@ function Invoke-StreamLock([string]$Name, [scriptblock]$Action) {
     }
 }
 
-function Get-StreamProcesses([string]$Name) {
+function Get-StreamProcesses([string]$Name, [string]$OwnerSid = $streamUser) {
     $instances = Get-CimInstance Win32_Process -Filter "Name='$Name' AND SessionId=$streamSession"
     foreach ($instance in $instances) {
         try {
             $owner = Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid
-            if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $streamUser) { continue }
+            if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $OwnerSid) { continue }
             $process = [Diagnostics.Process]::GetProcessById($instance.ProcessId)
             $null = $process.Handle
             if ([Math]::Abs(($process.StartTime - $instance.CreationDate).TotalMilliseconds) -gt 1) {
@@ -121,9 +121,9 @@ function Get-BridgeIdentity([string]$Program) {
     if ($values.role -and $values.local_address) { return $values.role + '/' + $values.local_address }
 }
 
-function Stop-OldBridges([string]$Program) {
+function Stop-OldBridges([string]$Program, [string]$OwnerSid = $streamUser) {
     $identity = Get-BridgeIdentity $Program
-    $matching = @(foreach ($entry in Get-StreamProcesses 'WindowsStreamBridge.exe') {
+    $matching = @(foreach ($entry in Get-StreamProcesses 'WindowsStreamBridge.exe' $OwnerSid) {
         $path = $entry.Instance.ExecutablePath
         if ($path -and ($path -eq $Program -or ($identity -and (Get-BridgeIdentity $path) -eq $identity))) {
             $entry

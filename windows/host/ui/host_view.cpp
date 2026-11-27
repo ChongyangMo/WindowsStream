@@ -1,5 +1,7 @@
 #include "host_view.h"
 #include "../version.h"
+#include "../../shared/host_control.h"
+#include <commctrl.h>
 
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -35,19 +37,22 @@ bool HostView::Create(HWND window, const HostConfig& config) {
     const wchar_t* labels[] = { L"正在启动", L"Ctrl+Alt+F11 解除", mode, L"本机 IP", L"", L"版号", HostVersion().c_str(),
         L"运行权限", config.elevated ? L"管理员" : L"普通用户",
         L"文字剪贴板", clipboard_ ? L"已启用" : L"已关闭",
-        L"双向文件拖拽", drag_ ? L"已启用" : L"已关闭", L"隐藏", L"退出" };
+        L"双向文件拖拽", drag_ ? L"已启用" : L"已关闭", L"升级管理员权限", L"隐藏", L"退出" };
     static_assert(ARRAYSIZE(labels) == Count);
     for (size_t i = 0; i < Count; ++i) {
-        const bool button = i == Hide || i == Exit;
+        const bool button = i >= Elevate;
         const bool address = i == Address;
         const auto style = button ? BS_PUSHBUTTON : address ? ES_READONLY | ES_AUTOHSCROLL :
             SS_NOPREFIX | (i == Mode ? SS_CENTER : SS_LEFT) | SS_CENTERIMAGE;
-        const auto id = button ? reinterpret_cast<HMENU>(static_cast<INT_PTR>(i == Hide ? 1 : 2)) : nullptr;
+        const UINT command = i == Elevate ? kHostElevateCommand : i == Hide ? 1 : 2;
+        const auto id = button ? reinterpret_cast<HMENU>(static_cast<INT_PTR>(command)) : nullptr;
+        const DWORD visibility = i != Elevate || !config.elevated ? WS_VISIBLE : 0;
         controls_[i] = CreateWindowW(button ? L"BUTTON" : address ? L"EDIT" : L"STATIC", labels[i],
-            WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_, id, nullptr, nullptr);
+            WS_CHILD | visibility | style, 0, 0, 0, 0, window_, id, nullptr, nullptr);
         if (!controls_[i]) return false;
     }
     SendMessageW(controls_[Address], EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+    SendMessageW(controls_[Elevate], BCM_SETSHIELD, 0, TRUE);
     SetColors();
     Layout();
     return true;
@@ -63,7 +68,7 @@ void HostView::Layout() {
         {40, 197, 119, 34}, {166, 197, 218, 34},
         {22, 241, 94, 28}, {119, 241, 73, 28},
         {218, 241, 111, 28}, {332, 241, 76, 28},
-        {231, 283, 84, 34}, {325, 283, 84, 34},
+        {22, 283, 158, 34}, {231, 283, 84, 34}, {325, 283, 84, 34},
     };
     static_assert(ARRAYSIZE(boxes) == Count);
     const auto body = Font(dpi_, 15, FW_NORMAL);

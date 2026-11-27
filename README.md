@@ -16,7 +16,6 @@
 
 - 控制端 `windows/build/2release/controller/WindowsStream.exe`
 - 被控端 `windows/build/2release/host/WindowsStream-Host.exe`
-- 管理员被控端 `windows/build/2release/host/WindowsStream-Host-Admin.exe`
 
 每次构建按 UTC 自动生成被控端版号。EXE 的「属性 → 详细信息」、被控端主窗口和托盘提示、控制端连接日志均显示该版号。
 
@@ -51,4 +50,6 @@ start "" /wait WindowsStream.exe --remote-files "C:\path\to\client.ini" tail "vi
 
 管理员权限运行的被控端默认开启文字剪贴板和双向文件拖拽。需要调整时，在被控端 `host.ini` 的 `[administrator_permissions]` 设置 `clipboard` 或 `file_drag`。
 
-中转机使用原来的 Windows 管理员账号运行最新版 `WindowsStream-Host-Admin.exe`，确认现场首次安装。控制端更新后继续用原配对连接。出现 UAC 时，等画面重连并显示「UAC 加密输入」，再手动点击确认或输入 Windows 要求的管理员凭据。
+双击 `WindowsStream-Host.exe` 以当前 Windows 用户的普通权限启动。需要管理员权限时，在主窗口或托盘菜单点「升级管理员权限」，在被控机上确认首次 UAC 提示。已连接的控制端会短暂断开，并沿用原配对重连。下次登录仍按普通权限的「开机自启动」设置运行。
+
+中转被控端切到管理员权限后，原有的 UAC 会话功能可继续使用。后续出现 UAC 时，等控制端重连并显示「UAC 加密输入」，再手动操作 Windows 确认窗口。

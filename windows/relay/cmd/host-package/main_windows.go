@@ -34,6 +34,12 @@ func launch() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("无法读取被控端位置：%w", err)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "--upgrade-admin" {
+		if len(os.Args) != 4 || !windows.GetCurrentProcessToken().IsElevated() {
+			return "", errors.New("请从被控端窗口升级管理员权限")
+		}
+		return "", launchAdministrator(os.Args[2], os.Args[3])
+	}
 	source := filepath.Dir(executable)
 	configured, err := hasHostConfig(source)
 	if err != nil {
@@ -57,7 +63,7 @@ func launch() (string, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return "", err
 	}
-	return launchVariant(root, source, configured)
+	return launchStandard(root, executable, configured)
 }
 
 func hasHostConfig(source string) (bool, error) {
@@ -90,7 +96,7 @@ func acquireLaunchMutex() (windows.Handle, error) {
 	return handle, nil
 }
 
-func startHost(app, installTo string, admin bool) error {
+func startHost(app, installTo string, options ...string) error {
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return err
@@ -100,9 +106,7 @@ func startHost(app, installTo string, admin bool) error {
 	if installTo != "" {
 		args = append(args, "-InstallTo", installTo)
 	}
-	if admin {
-		args = append(args, "-AdminRelay")
-	}
+	args = append(args, options...)
 	command := exec.Command(powershell, args...)
 	command.Dir = app
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}

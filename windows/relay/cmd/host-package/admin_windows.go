@@ -1,4 +1,4 @@
-//go:build windows && hostpackage && hostadmin
+//go:build windows && hostpackage
 
 package main
 
@@ -7,60 +7,92 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func launchVariant(userRoot, source string, configured bool) (string, error) {
+func launchAdministrator(pidText, creationText string) error {
+	pid, err := strconv.ParseUint(pidText, 10, 32)
+	if err != nil || pid == 0 {
+		return errors.New("被控端权限交接参数无效")
+	}
+	expected, err := strconv.ParseUint(creationText, 10, 64)
+	if err != nil || expected == 0 {
+		return errors.New("被控端权限交接参数无效")
+	}
+	parent, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return fmt.Errorf("无法找到原被控端：%w", err)
+	}
+	defer windows.CloseHandle(parent)
+	source, owner, err := elevationSource(parent, uint32(pid), expected)
+	if err != nil {
+		return err
+	}
 	root, err := adminDirectory()
 	if err != nil {
-		return "", fmt.Errorf("无法准备管理员版安装目录：%w", err)
+		return fmt.Errorf("无法准备管理员运行目录：%w", err)
 	}
-	mode := "universal"
-	if configured {
-		mode = "configured"
-	}
-	root = filepath.Join(root, mode)
+	root = filepath.Join(root, "configured-"+owner)
 	if err := os.MkdirAll(root, 0700); err != nil {
-		return "", err
+		return err
 	}
 	app, err := installPayload(root)
 	if err != nil {
-		return "", fmt.Errorf("无法准备管理员版被控端：%w", err)
+		return fmt.Errorf("无法准备管理员权限被控端：%w", err)
 	}
-	if configured {
-		for _, name := range []string{"host.ini", "relay.ini"} {
-			data, err := os.ReadFile(filepath.Join(source, name))
-			if name == "relay.ini" && errors.Is(err, os.ErrNotExist) {
-				if err := os.Remove(filepath.Join(app, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return "", err
-				}
-				continue
+	for _, name := range []string{"host.ini", "relay.ini"} {
+		target := filepath.Join(app, name)
+		data, err := os.ReadFile(filepath.Join(source, name))
+		if name == "relay.ini" && errors.Is(err, os.ErrNotExist) {
+			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
-			if err != nil {
-				return "", err
-			}
-			if err := writeAtomic(filepath.Join(app, name), data); err != nil {
-				return "", err
-			}
+			continue
 		}
-		return "", startHost(app, "", true)
-	}
-	if err := configureIdentity(userRoot, source, app); err != nil {
-		return "", fmt.Errorf("无法沿用本机配对：%w", err)
-	}
-	if data, err := os.ReadFile(filepath.Join(userRoot, "remote-files.ini")); err == nil {
-		if err := writeAtomic(filepath.Join(root, "remote-files.ini"), data); err != nil {
-			return "", err
+		if err != nil {
+			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+		if err := writeAtomic(target, data); err != nil {
+			return err
+		}
 	}
-	if err := startHost(app, "", true); err != nil {
-		return "", err
+	return startHost(app, "", "-AdminRelay", "-UpgradeFromPid", pidText, "-UpgradeFromCreation", creationText,
+		"-UpgradeFromFolder", source, "-UpgradeFromOwner", owner)
+}
+
+func elevationSource(parent windows.Handle, pid uint32, expected uint64) (string, string, error) {
+	var created, exited, kernel, user windows.Filetime
+	var session, parentSession uint32
+	path := make([]uint16, 32768)
+	length := uint32(len(path))
+	if windows.GetProcessTimes(parent, &created, &exited, &kernel, &user) != nil ||
+		uint64(created.HighDateTime)<<32|uint64(created.LowDateTime) != expected ||
+		windows.ProcessIdToSessionId(pid, &parentSession) != nil ||
+		windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session) != nil || session != parentSession ||
+		windows.QueryFullProcessImageName(parent, 0, &path[0], &length) != nil {
+		return "", "", errors.New("原被控端已退出或登录会话已改变")
 	}
-	return exportPair(app, source, userRoot)
+	program := windows.UTF16ToString(path[:length])
+	if !strings.EqualFold(filepath.Base(program), "WindowsStreamHost.exe") {
+		return "", "", errors.New("原进程不是 WindowsStream 被控端")
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(parent, windows.TOKEN_QUERY, &token); err != nil {
+		return "", "", err
+	}
+	defer token.Close()
+	owner, err := token.GetTokenUser()
+	if err != nil {
+		return "", "", err
+	}
+	if token.IsElevated() {
+		return "", "", errors.New("被控端已拥有管理员权限")
+	}
+	return filepath.Dir(program), owner.User.Sid.String(), nil
 }
 
 func adminDirectory() (string, error) {

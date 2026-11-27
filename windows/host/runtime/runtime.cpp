@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "autorun.h"
+#include "elevation.h"
 #include "keepalive_task.h"
 #include "../../shared/host_control.h"
 
@@ -24,15 +25,16 @@ void HostRuntime::Start(HWND window, const HostConfig& config, bool background, 
     ini_ = PortableDir() + L"\\host.ini";
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     const bool guardReady = !config_.watchdog || guard_.Start();
-    if (config_.manageAutoStart && !SetUserAutoStart(config_.autoStart, config_.relayAutoStart)) config_.autoStart = false;
+    if (!config_.elevated && config_.manageAutoStart && !SetUserAutoStart(config_.autoStart, config_.relayAutoStart))
+        config_.autoStart = false;
     if (config_.keepAwake && !Awake(true)) config_.keepAwake = false;
     if (!config_.keepAwake) RestoreDormantScreenSaver(PortableDir());
     power_.Start(window_);
     const bool hidden = config_.tray && tray_.Add(window_) && background;
     ShowWindow(window_, hidden ? SW_HIDE : show == SW_HIDE ? SW_SHOWNOACTIVATE : show);
-    StartScheduledKeepAlive(PortableDir(), config_.elevated);
+    if (!config_.elevated) StartScheduledKeepAlive(PortableDir());
     LogLine("托盘常驻：%s；登录自启 %s，保持唤醒 %s，异常恢复 %s", tray_.Added() ? "已启用" : "未启用",
-        config_.manageAutoStart ? (config_.autoStart ? "开" : "关") : "由外部管理",
+        config_.elevated ? "沿用普通权限设置" : config_.manageAutoStart ? (config_.autoStart ? "开" : "关") : "由外部管理",
         config_.keepAwake ? "开" : "关", config_.watchdog ? (guardReady ? "开" : "等待重试") : "关");
 }
 void HostRuntime::Stop() { guard_.Stop(); power_.Stop(); idle_.Stop(); KillTimer(window_, 30); awake_.Release(updateHandoff_); tray_.Remove(); }
@@ -87,7 +89,7 @@ bool HostRuntime::Handle(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& re
         case kTrayCallback: {
             const auto event = LOWORD(lParam);
             if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP)
-                tray_.Menu(config_.manageAutoStart, config_.autoStart, config_.keepAwake);
+                tray_.Menu(!config_.elevated, config_.manageAutoStart && !config_.elevated, config_.autoStart, config_.keepAwake);
             else if (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONDBLCLK) Show();
             return true;
         }
@@ -104,8 +106,16 @@ bool HostRuntime::Handle(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& re
                     else RequestExit("用户主动退出");
                     return true;
                 case kTrayShow: Show(); return true;
+                case kHostElevateCommand:
+                    if (!config_.elevated && !elevationPending_ && !exiting_ && !endingSession_) {
+                        elevationPending_ = true;
+                        if (!RequestHostElevation(window_))
+                            MessageBoxW(window_, L"无法升级管理员权限，请重新打开被控端后再试。", L"WindowsStream", MB_OK | MB_ICONERROR);
+                        elevationPending_ = false;
+                    }
+                    return true;
                 case kTrayAutoStart:
-                    if (config_.manageAutoStart) {
+                    if (!config_.elevated && config_.manageAutoStart) {
                         if (SaveUserAutoStart(!config_.autoStart, config_.relayAutoStart, config_.autoStartIni))
                             config_.autoStart = !config_.autoStart;
                         else MessageBoxW(window_, L"无法保存开机自启动设置，请检查程序目录和 Windows 启动权限。",

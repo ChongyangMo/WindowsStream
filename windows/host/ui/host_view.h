@@ -16,7 +16,7 @@ public:
 private:
     enum Control : size_t {
         Status, StatusHint, Mode, AddressLabel, Address, VersionLabel, Version, PermissionLabel, Permission,
-        ClipboardLabel, ClipboardValue, DragLabel, DragValue, Hide, Exit, Count
+        ClipboardLabel, ClipboardValue, DragLabel, DragValue, Elevate, Hide, Exit, Count
     };
     int Scale(int value) const;
     void Layout();

@@ -3,6 +3,6 @@
 
 inline constexpr wchar_t kScheduledKeepAliveArgument[] = L"--scheduled-keepalive";
 
-void StartScheduledKeepAlive(const std::filesystem::path& root, bool elevated);
+void StartScheduledKeepAlive(const std::filesystem::path& root);
 void PauseScheduledKeepAlive(const std::filesystem::path& root);
 int RunScheduledKeepAlive();

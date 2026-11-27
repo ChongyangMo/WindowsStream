@@ -40,6 +40,7 @@
     <ClCompile Include="..\host\proxy\packet_relay.cpp"><Filter>host\proxy</Filter></ClCompile>
     <ClCompile Include="..\host\proxy\proxy_client.cpp"><Filter>host\proxy</Filter></ClCompile>
     <ClCompile Include="..\host\runtime\autorun.cpp"><Filter>host\runtime</Filter></ClCompile>
+    <ClCompile Include="..\host\runtime\elevation.cpp"><Filter>host\runtime</Filter></ClCompile>
     <ClCompile Include="..\host\runtime\awake.cpp"><Filter>host\runtime</Filter></ClCompile>
     <ClCompile Include="..\host\runtime\idle_pulse.cpp"><Filter>host\runtime</Filter></ClCompile>
     <ClCompile Include="..\host\runtime\keepalive.cpp"><Filter>host\runtime</Filter></ClCompile>
@@ -94,6 +95,7 @@
     <ClInclude Include="..\host\proxy\client.h"><Filter>host\proxy</Filter></ClInclude>
     <ClInclude Include="..\host\proxy\packet_relay.h"><Filter>host\proxy</Filter></ClInclude>
     <ClInclude Include="..\host\runtime\autorun.h"><Filter>host\runtime</Filter></ClInclude>
+    <ClInclude Include="..\host\runtime\elevation.h"><Filter>host\runtime</Filter></ClInclude>
     <ClInclude Include="..\host\runtime\awake.h"><Filter>host\runtime</Filter></ClInclude>
     <ClInclude Include="..\host\runtime\idle_pulse.h"><Filter>host\runtime</Filter></ClInclude>
     <ClInclude Include="..\host\runtime\keepalive.h"><Filter>host\runtime</Filter></ClInclude>

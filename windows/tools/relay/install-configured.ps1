@@ -44,6 +44,10 @@ function Install-ConfiguredHost([string]$Payload, [string]$Folder, [bool]$Relay)
         $item = Get-Item -LiteralPath $target -Force
         $item.Attributes = $item.Attributes -bor [IO.FileAttributes]::Hidden
     }
+    $package = Join-Path $Payload 'package.ini'
+    if (Test-Path -LiteralPath $package -PathType Leaf) {
+        Install-HostFile $package (Join-Path $Folder 'package.ini')
+    }
 
     $ini = Join-Path $Folder 'host.ini'
     $background = Read-RelaySection $ini 'background'

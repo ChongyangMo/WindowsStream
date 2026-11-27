@@ -57,6 +57,7 @@
     <ClCompile Include="..\host\proxy\packet_relay.cpp" />
     <ClCompile Include="..\host\proxy\proxy_client.cpp" />
     <ClCompile Include="..\host\runtime\autorun.cpp" />
+    <ClCompile Include="..\host\runtime\elevation.cpp" />
     <ClCompile Include="..\host\runtime\awake.cpp" />
     <ClCompile Include="..\host\runtime\idle_pulse.cpp" />
     <ClCompile Include="..\host\runtime\keepalive.cpp" />
@@ -115,6 +116,7 @@
     <ClInclude Include="..\host\proxy\client.h" />
     <ClInclude Include="..\host\proxy\packet_relay.h" />
     <ClInclude Include="..\host\runtime\autorun.h" />
+    <ClInclude Include="..\host\runtime\elevation.h" />
     <ClInclude Include="..\host\runtime\awake.h" />
     <ClInclude Include="..\host\runtime\idle_pulse.h" />
     <ClInclude Include="..\host\runtime\keepalive.h" />

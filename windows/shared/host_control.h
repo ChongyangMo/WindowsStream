@@ -4,6 +4,7 @@
 constexpr UINT kHostShowWindow = WM_APP + 21;
 constexpr UINT kHostExitForUpdate = WM_APP + 22;
 constexpr UINT kHostExitCommand = 41002;
+constexpr UINT kHostElevateCommand = 41005;
 constexpr WORD kHostReplacementNotification = 1;
 inline constexpr wchar_t kHostInstanceMutex[] = L"Local\\WindowsStreamHost";
 

@@ -4,6 +4,7 @@
 #include "update/client.h"
 #include "update/apply.h"
 #include "runtime/autorun.h"
+#include "runtime/elevation.h"
 #include "runtime/keepalive_task.h"
 #include "runtime/runtime.h"
 #include "ui/host_view.h"
@@ -134,8 +135,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::string bootId;
     const bool background = arguments && argumentCount == 2 && std::wstring(arguments[1]) == L"--background";
     const bool updated = arguments && argumentCount == 3 && std::wstring(arguments[1]) == L"--updated";
+    const bool promote = arguments && argumentCount >= 2 && std::wstring_view(arguments[1]) == L"--upgrade-admin";
+    const DWORD promotePid = promote && argumentCount == 4 ? wcstoul(arguments[2], nullptr, 10) : 0;
+    const uint64_t promoteCreated = promote && argumentCount == 4 ? _wcstoui64(arguments[3], nullptr, 10) : 0;
     if (updated) bootId = WideToUtf8(arguments[2]);
     if (arguments) LocalFree(arguments);
+    HostConfig config;
+    std::wstring error;
+    std::unique_ptr<HostUpdateLock> handoff;
+    if (promote) {
+        if (LoadHostConfig(config, error) && config.elevated)
+            handoff = std::make_unique<HostUpdateLock>(5000);
+        if (!handoff || !*handoff || !FinishHostElevation(promotePid, promoteCreated)) {
+            LogLine("管理员权限交接失败");
+            MessageBoxW(nullptr, L"管理员权限交接失败，请检查被控端状态后重试。", L"WindowsStream", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+    }
     HANDLE single = CreateMutexW(nullptr, TRUE, kHostInstanceMutex);
     if (!single || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (single) CloseHandle(single);
@@ -146,10 +162,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         return 0;
     }
+    handoff.reset();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HostConfig config;
-    std::wstring error;
-    if (!LoadHostConfig(config, error)) {
+    if (!promote && !LoadHostConfig(config, error)) {
         if (background) LogLine("后台启动被控端失败：%s", WideToUtf8(error).c_str());
         else MessageBoxW(nullptr, error.c_str(), L"WindowsStream", MB_OK | MB_ICONERROR);
         CloseHandle(single);
@@ -174,8 +189,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     view.ResizeForDpi(GetDpiForWindow(window));
     runtime.Start(window, config, background || (updated && config.startHidden), show,
                   [window] { server.Stop(); DestroyWindow(window); }, [] { return server.Progress(); });
-    LogLine("WindowsStream 被控端版本：%s，模式：%s", WideToUtf8(HostVersion()).c_str(),
-        config.reverse ? "主动连接控制端" : "等待控制端连接");
+    LogLine("WindowsStream 被控端版本：%s，权限：%s，模式：%s", WideToUtf8(HostVersion()).c_str(),
+        config.elevated ? "管理员" : "普通用户", config.reverse ? "主动连接控制端" : "等待控制端连接");
     LogLine("文字剪贴板：%s，双向文件拖拽：%s",
         config.clipboard ? "已启用" : "已关闭", config.fileDrag ? "已启用" : "已关闭");
     HostUpdateClient updateClient;
