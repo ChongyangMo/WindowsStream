@@ -1,17 +1,12 @@
 #include "config.h"
 #include <filesystem>
 
-namespace {
-bool IsElevated() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    TOKEN_ELEVATION elevation{};
-    DWORD bytes = 0;
-    const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, sizeof elevation, &bytes) &&
-        elevation.TokenIsElevated != 0;
-    CloseHandle(token);
-    return elevated;
-}
+bool HostIsAdministrator() {
+    alignas(SID) BYTE sid[SECURITY_MAX_SID_SIZE]{};
+    DWORD bytes = sizeof sid;
+    BOOL member = FALSE;
+    return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &bytes) &&
+        CheckTokenMembership(nullptr, sid, &member) && member;
 }
 
 void ReadHostAutoStart(const std::filesystem::path& ini, HostConfig& config) {
@@ -80,7 +75,7 @@ bool LoadHostConfig(HostConfig& config, std::wstring& error) {
         error = L"分辨率配置只能是 native 或 limited"; return false;
     }
     config.nativeResolution = _wcsicmp(buffer, L"native") == 0;
-    config.elevated = IsElevated();
+    config.elevated = HostIsAdministrator();
     const auto sharing = config.elevated ? L"administrator_permissions" : L"permissions";
     config.clipboard = GetPrivateProfileIntW(sharing, L"clipboard", 1, path.c_str()) != 0;
     config.fileDrag = GetPrivateProfileIntW(sharing, L"file_drag", 1, path.c_str()) != 0;

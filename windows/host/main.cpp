@@ -126,6 +126,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     if (arguments && argumentCount == 2 && std::wstring_view(arguments[1]) == kRelayAutoStartArgument) {
         LocalFree(arguments);
+        if (HostIsAdministrator() && !IsAdminPackageRuntime(PortableDir()))
+            return RelaunchStandardHost() ? 0 : 1;
         return LaunchRelayAutoStart();
     }
     if (arguments && argumentCount == 2 && std::wstring_view(arguments[1]) == kScheduledKeepAliveArgument) {
@@ -133,13 +135,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return RunScheduledKeepAlive();
     }
     std::string bootId;
-    const bool background = arguments && argumentCount == 2 && std::wstring(arguments[1]) == L"--background";
-    const bool updated = arguments && argumentCount == 3 && std::wstring(arguments[1]) == L"--updated";
+    const bool administratorSession = arguments && argumentCount >= 2 && std::wstring_view(arguments[1]) == kHostAdministratorSession;
+    const int mode = administratorSession ? 2 : 1;
+    const bool background = arguments && argumentCount == mode + 1 && std::wstring_view(arguments[mode]) == L"--background";
+    const bool updated = arguments && argumentCount == mode + 2 && std::wstring_view(arguments[mode]) == L"--updated";
     const bool promote = arguments && argumentCount >= 2 && std::wstring_view(arguments[1]) == L"--upgrade-admin";
     const DWORD promotePid = promote && argumentCount == 4 ? wcstoul(arguments[2], nullptr, 10) : 0;
     const uint64_t promoteCreated = promote && argumentCount == 4 ? _wcstoui64(arguments[3], nullptr, 10) : 0;
-    if (updated) bootId = WideToUtf8(arguments[2]);
+    if (updated) bootId = WideToUtf8(arguments[mode + 1]);
     if (arguments) LocalFree(arguments);
+    const bool administrator = HostIsAdministrator();
+    if (!promote && !administratorSession && administrator) {
+        if (RelaunchStandardHost()) return 0;
+        if (!background)
+            MessageBoxW(nullptr, L"无法以普通权限启动被控端。", L"WindowsStream", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    if (administratorSession && !administrator) return 1;
     HostConfig config;
     std::wstring error;
     std::unique_ptr<HostUpdateLock> handoff;

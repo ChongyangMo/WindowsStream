@@ -60,7 +60,10 @@ try {
         if ($relay) { $required += $relayProgram }
         Assert-StreamFiles $required
         $options = @{ FilePath = $hostProgram; WorkingDirectory = $folder; PassThru = $true }
-        if ($Background) { $options.ArgumentList = '--background' }
+        $arguments = @()
+        if ($AdminRelay) { $arguments += '--administrator-session' }
+        if ($Background) { $arguments += '--background' }
+        if ($arguments.Count) { $options.ArgumentList = $arguments }
         $started = Start-Process @options
         try {
             if (!$started.WaitForInputIdle(8000) -or $started.HasExited) { throw '新版 WindowsStream 被控端未能启动。' }

@@ -2,6 +2,7 @@
 #include "../../shared/crypto.h"
 #include "../../shared/host_control.h"
 #include "../runtime/awake.h"
+#include "../config.h"
 
 namespace updates {
 namespace {
@@ -12,7 +13,9 @@ void State(const std::filesystem::path& root, const wchar_t* result, const std::
     if (rejected) WritePrivateProfileStringW(L"update", L"rejected_sha256", Utf8ToWide(hash).c_str(), path.c_str());
 }
 bool Launch(const std::filesystem::path& target, const std::wstring& arguments, PROCESS_INFORMATION& process) {
-    std::wstring command = L"\"" + target.wstring() + L"\"" + arguments;
+    std::wstring command = L"\"" + target.wstring() + L"\"";
+    if (HostIsAdministrator()) command += L" " + std::wstring(kHostAdministratorSession);
+    command += arguments;
     STARTUPINFOW startup{sizeof startup};
     startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_SHOWMINNOACTIVE;
     return CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,

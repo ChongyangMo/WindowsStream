@@ -89,7 +89,11 @@ func elevationSource(parent windows.Handle, pid uint32, expected uint64) (string
 	if err != nil {
 		return "", "", err
 	}
-	if token.IsElevated() {
+	admin, err := hasAdminRights(token)
+	if err != nil {
+		return "", "", err
+	}
+	if admin {
 		return "", "", errors.New("被控端已拥有管理员权限")
 	}
 	return filepath.Dir(program), owner.User.Sid.String(), nil

@@ -1,9 +1,50 @@
 #include "elevation.h"
 #include "keepalive.h"
+#include "../config.h"
 #include "../../shared/host_control.h"
 #include "../../shared/update_package.h"
 #include <filesystem>
 #include <shellapi.h>
+#include <winsafer.h>
+
+bool RelaunchStandardHost() {
+    SAFER_LEVEL_HANDLE level = nullptr;
+    HANDLE token = nullptr;
+    if (SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &level, nullptr)) {
+        SaferComputeTokenFromLevel(level, nullptr, &token, 0, nullptr);
+        SaferCloseLevel(level);
+    }
+    if (!token) {
+        LogLine("无法生成普通用户令牌");
+        return false;
+    }
+    alignas(SID) BYTE sid[SECURITY_MAX_SID_SIZE]{};
+    DWORD bytes = sizeof sid;
+    TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
+    STARTUPINFOW startup{sizeof startup};
+    GetStartupInfoW(&startup);
+    PROCESS_INFORMATION child{};
+    auto command = std::wstring(GetCommandLineW());
+    const auto module = updates::ModulePath();
+    HANDLE membershipToken = nullptr;
+    BOOL admin = TRUE;
+    const bool configured = CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &bytes) &&
+        DuplicateToken(token, SecurityIdentification, &membershipToken) &&
+        CheckTokenMembership(membershipToken, sid, &admin);
+    if (membershipToken) CloseHandle(membershipToken);
+    bytes = sizeof sid;
+    const bool launched = configured && !admin && CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &bytes) &&
+        SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof label + bytes) &&
+        CreateProcessAsUserW(token, module.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                             nullptr, nullptr, &startup, &child);
+    if (!launched) LogLine("以普通权限启动被控端失败，系统错误 %lu", GetLastError());
+    CloseHandle(token);
+    if (launched) {
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+    }
+    return launched;
+}
 
 bool RequestHostElevation(HWND owner) {
     const std::filesystem::path module = updates::ModulePath();

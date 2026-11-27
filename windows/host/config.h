@@ -34,4 +34,5 @@ struct HostConfig {
 };
 
 bool LoadHostConfig(HostConfig& config, std::wstring& error);
+bool HostIsAdministrator();
 void ReadHostAutoStart(const std::filesystem::path& ini, HostConfig& config);

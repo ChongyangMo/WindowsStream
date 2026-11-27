@@ -7,6 +7,7 @@ constexpr UINT kHostExitCommand = 41002;
 constexpr UINT kHostElevateCommand = 41005;
 constexpr WORD kHostReplacementNotification = 1;
 inline constexpr wchar_t kHostInstanceMutex[] = L"Local\\WindowsStreamHost";
+inline constexpr wchar_t kHostAdministratorSession[] = L"--administrator-session";
 
 // 恢复与升级共用此锁，避免同时终止或启动同一个被控端。
 class HostUpdateLock {

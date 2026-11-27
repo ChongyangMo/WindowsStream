@@ -34,11 +34,21 @@ func launch() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("无法读取被控端位置：%w", err)
 	}
+	admin, err := hasAdminRights(windows.GetCurrentProcessToken())
+	if err != nil {
+		return "", fmt.Errorf("无法读取当前 Windows 权限：%w", err)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--upgrade-admin" {
-		if len(os.Args) != 4 || !windows.GetCurrentProcessToken().IsElevated() {
+		if len(os.Args) != 4 || !admin {
 			return "", errors.New("请从被控端窗口升级管理员权限")
 		}
 		return "", launchAdministrator(os.Args[2], os.Args[3])
+	}
+	if admin {
+		if err := startAsStandard(executable); err != nil {
+			return "", fmt.Errorf("无法以普通权限启动被控端：%w", err)
+		}
+		return "", nil
 	}
 	source := filepath.Dir(executable)
 	configured, err := hasHostConfig(source)

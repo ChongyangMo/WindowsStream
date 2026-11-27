@@ -1,6 +1,7 @@
 #include "keepalive.h"
 #include "awake.h"
 #include "lock_policy.h"
+#include "../config.h"
 #include "../../shared/update_package.h"
 #include "../../shared/host_control.h"
 
@@ -118,7 +119,9 @@ int RunRecovery(DWORD parentId, uint64_t created, HANDLE parent, HANDLE stop, HA
         HANDLE active = OpenMutexW(SYNCHRONIZE, FALSE, kHostInstanceMutex);
         if (active) { CloseHandle(active); return 0; }
         if (!TakeRecoveryAttempt(root)) return 0;
-        std::wstring command = L"\"" + target.wstring() + L"\" --background";
+        std::wstring command = L"\"" + target.wstring() + L"\"";
+        if (HostIsAdministrator()) command += L" " + std::wstring(kHostAdministratorSession);
+        command += L" --background";
         STARTUPINFOW startup{sizeof startup};
         startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION child{};
