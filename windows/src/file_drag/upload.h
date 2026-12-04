@@ -9,6 +9,8 @@
 
 namespace filedrag {
 constexpr UINT kUploadChanged = WM_APP + 10;
+constexpr UINT kUploadProgressReady = WM_APP + 11;
+struct UploadProgress;
 struct Source;
 
 class Upload {
@@ -20,6 +22,7 @@ public:
     void Disconnect();
     bool Receive(uint8_t type, const std::vector<uint8_t>& payload);
     const wchar_t* Status();
+    void ShowProgress();
 
 private:
     class Target;
@@ -27,6 +30,7 @@ private:
         uint32_t id;
         std::shared_ptr<Connection> connection;
         std::vector<std::wstring> paths;
+        std::shared_ptr<UploadProgress> progress;
     };
     struct Reply {
         UploadStatus status;
@@ -38,7 +42,7 @@ private:
     bool Queue(std::vector<std::wstring> paths);
     void SetStatus(const wchar_t* status, ULONGLONG duration = 0);
     void Run();
-    bool Transfer(const Work& work);
+    bool Transfer(Work& work);
     bool SendBlocks(const Work& work, const std::vector<Source>& files);
     bool Active(const Work& work);
     bool Wait(const Work& work, bool forAcceptance);
@@ -50,6 +54,7 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     std::shared_ptr<Connection> connection_;
+    std::shared_ptr<UploadProgress> pendingProgress_;
     std::optional<Work> pending_;
     std::optional<Reply> reply_;
     uint32_t next_ = 0;

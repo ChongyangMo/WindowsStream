@@ -58,6 +58,7 @@
     <ClCompile Include="..\host\service\launcher.cpp"><Filter>host\service</Filter></ClCompile>
     <ClCompile Include="..\host\service\supervisor.cpp"><Filter>host\service</Filter></ClCompile>
     <ClCompile Include="..\host\session.cpp"><Filter>host</Filter></ClCompile>
+    <ClCompile Include="..\host\assist_host.cpp"><Filter>host</Filter></ClCompile>
     <ClCompile Include="..\host\stream.cpp"><Filter>host</Filter></ClCompile>
     <ClCompile Include="..\host\update\apply.cpp"><Filter>host\update</Filter></ClCompile>
     <ClCompile Include="..\host\update\client.cpp"><Filter>host\update</Filter></ClCompile>
@@ -82,6 +83,7 @@
     <ClInclude Include="..\host\channel.h"><Filter>host</Filter></ClInclude>
     <ClInclude Include="..\host\clipboard.h"><Filter>host</Filter></ClInclude>
     <ClInclude Include="..\host\config.h"><Filter>host</Filter></ClInclude>
+    <ClInclude Include="..\host\assist_host.h"><Filter>host</Filter></ClInclude>
     <ClInclude Include="..\host\cursor.h"><Filter>host</Filter></ClInclude>
     <ClInclude Include="..\host\discovery.h"><Filter>host</Filter></ClInclude>
     <ClInclude Include="..\host\encoder_gpu_software.h"><Filter>host</Filter></ClInclude>

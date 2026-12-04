@@ -33,6 +33,7 @@
     <ClCompile Include="..\src\file_drag\stream.cpp" />
     <ClCompile Include="..\src\file_drag\transfer.cpp" />
     <ClCompile Include="..\src\file_drag\upload.cpp" />
+    <ClCompile Include="..\src\file_drag\upload_progress.cpp" />
     <ClCompile Include="..\src\remote_files\command.cpp" />
     <ClCompile Include="..\src\remote_files\pipe.cpp" />
     <ClCompile Include="..\src\remote_files\session.cpp" />
@@ -88,6 +89,7 @@
     <ClInclude Include="..\src\file_drag\stream.h" />
     <ClInclude Include="..\src\file_drag\transfer.h" />
     <ClInclude Include="..\src\file_drag\upload.h" />
+    <ClInclude Include="..\src\file_drag\upload_progress.h" />
     <ClInclude Include="..\shared\app_icon.h" />
     <ClInclude Include="..\shared\crypto.h" />
     <ClInclude Include="..\shared\consent_cipher.h" />

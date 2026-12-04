@@ -1,9 +1,16 @@
 #include "upload.h"
+#include "upload_progress.h"
 #include "../../shared/file_drag_source.h"
 #include <chrono>
+#include <numeric>
+#include <utility>
 #include <wrl/implements.h>
 
 namespace filedrag {
+namespace {
+constexpr uint64_t kProgressThreshold = 500ULL * 1024 * 1024;
+}
+
 class Upload::Target final : public Microsoft::WRL::RuntimeClass<
     Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IDropTarget> {
 public:
@@ -105,7 +112,7 @@ bool Upload::Queue(std::vector<std::wstring> paths) {
     active_ = next_;
     accepted_ = false;
     reply_.reset();
-    pending_.emplace(Work{active_, connection_, std::move(paths)});
+    pending_.emplace(Work{active_, connection_, std::move(paths), {}});
     SetStatus(L"正在发送文件…");
     changed_.notify_one();
     return true;
@@ -122,6 +129,15 @@ const wchar_t* Upload::Status() {
     return statusUntil_ && GetTickCount64() >= statusUntil_ ? L"" : status_;
 }
 
+void Upload::ShowProgress() {
+    std::shared_ptr<UploadProgress> progress;
+    {
+        std::lock_guard lock(mutex_);
+        progress = std::exchange(pendingProgress_, nullptr);
+    }
+    if (progress) ShowUploadProgress(viewer_, *progress);
+}
+
 void Upload::Run() {
     std::unique_lock lock(mutex_);
     while (running_) {
@@ -136,17 +152,30 @@ void Upload::Run() {
         else if (reply_ && reply_->status == UploadStatus::Failed) {
             LogLine("发送拖拽文件失败，被控端已保存 %u 个文件，错误码 %lu", reply_->completed, reply_->error);
         } else LogLine("发送拖拽文件失败或传输中断");
+        if (work.progress) work.progress->result = complete ? UploadProgress::Result::Complete : UploadProgress::Result::Failed;
         active_ = 0;
         SetStatus(complete ? L"文件已发送" : L"文件发送失败", 5000);
     }
 }
 
-bool Upload::Transfer(const Work& work) {
+bool Upload::Transfer(Work& work) {
     if (!Active(work)) return false;
     const auto files = OpenFiles(work.paths);
     if (files.empty()) {
         LogLine("无法打开拖入的文件，目录及不可读文件无法传输");
         return false;
+    }
+    // 单个文件的大小使用整数，批次大小只用于判断阈值和显示百分比。
+    const auto total = std::accumulate(files.begin(), files.end(), 0.0, [](double bytes, const Source& source) {
+        return bytes + static_cast<double>(source.file.size);
+    });
+    if (total > kProgressThreshold) {
+        work.progress = std::make_shared<UploadProgress>(total);
+        {
+            std::lock_guard lock(mutex_);
+            pendingProgress_ = work.progress;
+        }
+        PostMessageW(viewer_, kUploadProgressReady, 0, 0);
     }
     Writer offer;
     offer.u32(work.id);
@@ -167,6 +196,7 @@ bool Upload::Transfer(const Work& work) {
 bool Upload::SendBlocks(const Work& work, const std::vector<Source>& files) {
     Writer block;
     block.bytes.reserve(kUploadDataHeader + kUploadBlockSize);
+    double precedingBytes = 0;
     for (uint16_t index = 0; index < files.size(); ++index) {
         const auto& source = files[index];
         uint64_t offset = 0;
@@ -184,7 +214,9 @@ bool Upload::SendBlocks(const Work& work, const std::vector<Source>& files) {
             }
             if (!Send(work, MsgFileUploadData, block)) return false;
             offset += length;
+            if (work.progress) work.progress->sent.store(precedingBytes + static_cast<double>(offset), std::memory_order_relaxed);
         } while (offset < source.file.size);
+        precedingBytes += static_cast<double>(source.file.size);
     }
     return true;
 }

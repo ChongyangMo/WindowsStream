@@ -1,3 +1,4 @@
+#include "assist_host.h"
 #include "session.h"
 #include "version.h"
 #include "exclusive_mouse.h"
@@ -109,6 +110,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (serverResult >= 0) return serverResult;
     int argumentCount = 0;
     auto arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+    if (arguments && argumentCount == 2 && std::wstring_view(arguments[1]) == L"--helper-assist") {
+        LocalFree(arguments);
+        return RunHelperAssist(instance, false);
+    }
+    if (arguments && argumentCount == 2 && std::wstring_view(arguments[1]) == L"--helper-assist-silent") {
+        LocalFree(arguments);
+        return RunHelperAssist(instance, true);
+    }
     if (arguments && argumentCount >= 2 && std::wstring(arguments[1]) == L"--watchdog") {
         if (argumentCount != 8) { LocalFree(arguments); return 2; }
         const DWORD parent = wcstoul(arguments[2], nullptr, 10);

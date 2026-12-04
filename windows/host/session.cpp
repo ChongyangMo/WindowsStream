@@ -53,7 +53,7 @@ bool Serve(HostChannel& channel, FrameStream& stream, const HostConfig& config,
     filedrag::Receiver fileReceiver(channel);
     if (config.fileDrag && !servermode::SecureAgent() && (!fileDrag.Start() || !fileReceiver.Start())) return false;
     RemoteFilesHost remoteFiles(channel);
-    if (!remoteFiles.Start(!servermode::SecureAgent(), config.remoteFilesIni)) return false;
+    if (!remoteFiles.Start(!config.remoteFilesIni.empty() && !servermode::SecureAgent(), config.remoteFilesIni)) return false;
     const bool allowExclusiveMouse = config.exclusiveMouse && !servermode::SecureAgent();
     const auto sendMouseState = [&](ExclusiveMouseState state, DWORD error = ERROR_SUCCESS) {
         Writer status;

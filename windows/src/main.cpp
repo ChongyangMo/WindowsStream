@@ -658,6 +658,10 @@ void UpdateTitle() {
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == filedrag::kUploadProgressReady) {
+        g_fileUpload.ShowProgress();
+        return 0;
+    }
     auto& trace = ControllerTrace();
     const TraceActivity dispatching(trace.uiWork, static_cast<uint16_t>(message));
     if (message == WM_CLOSE) ReleaseAllRemote();
