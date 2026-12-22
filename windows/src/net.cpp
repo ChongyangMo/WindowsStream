@@ -15,8 +15,23 @@ void Connection::CloseReverseListener() {
 }
 
 bool RouteIsWireless(const sockaddr* address) {
+    if (!address) return false;
     DWORD index = 0;
-    if (GetBestInterfaceEx(const_cast<sockaddr*>(address), &index) != NO_ERROR) return false;
+    if (address->sa_family == AF_INET6) {
+        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(address);
+        if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+            sockaddr_in v4{};
+            v4.sin_family = AF_INET;
+            memcpy(&v4.sin_addr, v6->sin6_addr.u.Byte + 12, sizeof v4.sin_addr);
+            if (GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&v4), &index) != NO_ERROR) return false;
+        } else if (IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr) && v6->sin6_scope_id != 0) {
+            index = v6->sin6_scope_id;
+        } else if (GetBestInterfaceEx(const_cast<sockaddr*>(address), &index) != NO_ERROR) {
+            return false;
+        }
+    } else if (GetBestInterfaceEx(const_cast<sockaddr*>(address), &index) != NO_ERROR) {
+        return false;
+    }
     MIB_IF_ROW2 row{};
     row.InterfaceIndex = index;
     return GetIfEntry2(&row) == NO_ERROR && row.Type == IF_TYPE_IEEE80211;
@@ -77,31 +92,31 @@ bool Connection::Connect(const std::wstring& host, uint16_t port, const std::str
 
 bool Connection::AcceptReverse(const std::wstring& bindHost, uint16_t port, const std::string& token,
                                 const ClientDisplay& display, ServerInfo& info, std::wstring& error) {
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    if (InetPtonW(AF_INET, net::ListenAddress(bindHost).c_str(), &address.sin_addr) != 1) {
-        error = L"监听地址必须是 IPv4 地址或 auto";
+    if (!net::AutoBind(bindHost) && !net::IsNumericAddress(bindHost)) {
+        error = L"监听地址必须是 IP 地址或 auto";
         return false;
     }
     if (net::AutoBind(bindHost)) {
-        // 自动模式下网线链路或 169.254 地址缺失时被控端的包无法到达，状态变化时提示一次。
-        // 分开提示链路断开（对端断电、睡眠、扩展坞失电）和本机缺地址。
+        // 自动模式下网线链路或链路本地地址（IPv4 169.254 / IPv6 fe80::）缺失时状态变化提示一次。
         static ULONGLONG nextCheck = 0;
         static int linkState = -1, lastSeen = -1;
         if (GetTickCount64() >= nextCheck) {
             nextCheck = GetTickCount64() + 5000;
-            const int state = net::HasLinkLocalAddress() ? 2 : net::WiredLinkUp() ? 1 : 0;
+            const bool v4 = net::HasIPv4LinkLocalAddress();
+            const bool v6 = net::HasIPv6LinkLocalAddress();
+            const int state = (v4 || v6) ? (v4 && v6 ? 4 : v6 ? 3 : 2) : net::WiredLinkUp() ? 1 : 0;
             // 链路刚恢复时地址还在冲突检测，连续两次相同才提示，避免短暂误报缺地址。
             const bool stable = state == lastSeen;
             lastSeen = state;
             if (stable && state != linkState) {
                 static const char* const text[] = {
                     "本机有线网卡没有链路：被控端可能已断电、睡眠，或网线/扩展坞未供电；链路恢复后被控端会自动连入",
-                    "网线已接通但本机没有 169.254 链路地址，请在控制端托盘菜单选择「网络配置 > 配置网线直连」",
-                    "本机已有 169.254 链路地址，被控端可以通过网线连入"};
+                    "网线已接通但本机没有链路本地地址（169.254 / fe80::），请检查网卡设置或选择「网络配置 > 配置网线直连」",
+                    "本机已有 169.254 链路地址，被控端可以通过网线连入",
+                    "本机已有 IPv6 链路本地地址，新版被控端可免配 IP 直接连入",
+                    "本机已有 IPv4/IPv6 链路本地地址，被控端可以通过网线连入"};
                 uint64_t mbps = 0;
-                if (state == 2 && net::WiredLinkUp(&mbps) && mbps) LogLine("%s，链路 %llu Mbps", text[state], mbps);
+                if (state >= 2 && net::WiredLinkUp(&mbps) && mbps) LogLine("%s，链路 %llu Mbps", text[state], mbps);
                 else LogLine("%s", text[state]);
                 linkState = state;
             }
@@ -119,13 +134,10 @@ bool Connection::AcceptReverse(const std::wstring& bindHost, uint16_t port, cons
             Sleep(1000);
             return false;
         }
-        reverseListener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (reverseListener_ == INVALID_SOCKET) { error = L"无法创建监听套接字"; return false; }
-        BOOL exclusive = TRUE;
-        setsockopt(reverseListener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive);
-        if (bind(reverseListener_, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0 || listen(reverseListener_, 1) != 0) {
-            error = Utf8ToWide(net::BindError(bindHost, port, WSAGetLastError()));
-            CloseReverseListener();
+        int code = 0;
+        reverseListener_ = net::CreateTcpListener(bindHost, port, 1, &code);
+        if (reverseListener_ == INVALID_SOCKET) {
+            error = Utf8ToWide(net::BindError(bindHost, port, code));
             Sleep(1000);
             return false;
         }
@@ -144,11 +156,11 @@ bool Connection::AcceptReverse(const std::wstring& bindHost, uint16_t port, cons
         error.clear();
         return false;
     }
-    sockaddr_in peer{};
+    sockaddr_storage peer{};
     int length = sizeof peer;
     socket_ = accept(reverseListener_, reinterpret_cast<sockaddr*>(&peer), &length);
     if (socket_ == INVALID_SOCKET) { error = L"接收连接失败"; return false; }
-    if (!net::PeerAllowed(bindHost, peer)) {
+    if (!net::PeerAllowed(bindHost, reinterpret_cast<const sockaddr*>(&peer), length)) {
         closesocket(socket_);
         socket_ = INVALID_SOCKET;
         error.clear();

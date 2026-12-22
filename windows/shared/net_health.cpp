@@ -29,18 +29,43 @@ struct LanAddress {
     ULONG gatewayMetric = 0;
 };
 
-std::vector<uint8_t> ReadIPv4Adapters(ULONG extraFlags) {
+std::vector<uint8_t> ReadAdapters(ULONG family, ULONG extraFlags) {
     ULONG size = 16384;
     std::vector<uint8_t> buffer;
     ULONG status = ERROR_BUFFER_OVERFLOW;
     const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | extraFlags;
     for (int attempt = 0; attempt < 3 && status == ERROR_BUFFER_OVERFLOW; ++attempt) {
         buffer.resize(size);
-        status = GetAdaptersAddresses(AF_INET, flags, nullptr,
+        status = GetAdaptersAddresses(family, flags, nullptr,
                                       reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
     }
     if (status != NO_ERROR) return {};
     return buffer;
+}
+
+std::vector<uint8_t> ReadIPv4Adapters(ULONG extraFlags) {
+    return ReadAdapters(AF_INET, extraFlags);
+}
+
+std::wstring StripBrackets(const std::wstring& host) {
+    if (host.size() >= 2 && host.front() == L'[' && host.back() == L']') return host.substr(1, host.size() - 2);
+    return host;
+}
+
+bool ExtractIPv4(const sockaddr* peer, int length, IN_ADDR& out) {
+    if (!peer) return false;
+    if (peer->sa_family == AF_INET && length >= static_cast<int>(sizeof(sockaddr_in))) {
+        out = reinterpret_cast<const sockaddr_in*>(peer)->sin_addr;
+        return true;
+    }
+    if (peer->sa_family == AF_INET6 && length >= static_cast<int>(sizeof(sockaddr_in6))) {
+        const auto& v6 = reinterpret_cast<const sockaddr_in6*>(peer)->sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            memcpy(&out, v6.u.Byte + 12, sizeof out);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool UsableAdapter(const IP_ADAPTER_ADDRESSES& adapter) {
@@ -76,11 +101,146 @@ bool AnyPreferred(Match match) {
 
 bool AutoBind(const std::wstring& bind) { return _wcsicmp(bind.c_str(), L"auto") == 0; }
 std::wstring ListenAddress(const std::wstring& bind) { return AutoBind(bind) ? L"0.0.0.0" : bind; }
-bool PeerAllowed(const std::wstring& bind, const sockaddr_in& peer) {
-    return !AutoBind(bind) || LinkLocal(peer.sin_addr);
+
+bool ParseEndpoint(const std::wstring& host, uint16_t port, sockaddr_storage& address, int& length) {
+    address = {};
+    length = 0;
+    const auto clean = StripBrackets(host);
+    if (clean.empty()) return false;
+    ADDRINFOW hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    ADDRINFOW* resolved = nullptr;
+    const auto service = std::to_wstring(port);
+    if (GetAddrInfoW(clean.c_str(), service.c_str(), &hints, &resolved) != 0 || !resolved) return false;
+    bool ok = false;
+    if ((resolved->ai_family == AF_INET || resolved->ai_family == AF_INET6) &&
+        resolved->ai_addrlen <= sizeof address) {
+        memcpy(&address, resolved->ai_addr, resolved->ai_addrlen);
+        length = static_cast<int>(resolved->ai_addrlen);
+        ok = true;
+    }
+    FreeAddrInfoW(resolved);
+    return ok;
 }
-bool HasLinkLocalAddress() {
+
+bool IsNumericAddress(const std::wstring& host) {
+    sockaddr_storage address{};
+    int length = 0;
+    return ParseEndpoint(host, 0, address, length);
+}
+
+std::wstring FormatAddress(const sockaddr* address, int length) {
+    IN_ADDR v4{};
+    if (ExtractIPv4(address, length, v4)) return IPv4Text(v4);
+    if (address && address->sa_family == AF_INET6 && length >= static_cast<int>(sizeof(sockaddr_in6))) {
+        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(address);
+        wchar_t text[INET6_ADDRSTRLEN]{};
+        if (!InetNtopW(AF_INET6, &v6->sin6_addr, text, INET6_ADDRSTRLEN)) return {};
+        std::wstring result = text;
+        if (IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr) && v6->sin6_scope_id != 0)
+            result += L"%" + std::to_wstring(v6->sin6_scope_id);
+        return result;
+    }
+    return {};
+}
+
+SOCKET CreateTcpListener(const std::wstring& bindHost, uint16_t port, int backlog, int* errorCode) {
+    if (errorCode) *errorCode = 0;
+    const auto bindAndListen = [&](int family, const sockaddr* addr, int addrLen, bool dualStack, int& code) -> SOCKET {
+        code = 0;
+        SOCKET s = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) { code = WSAGetLastError(); return INVALID_SOCKET; }
+        if (family == AF_INET6) {
+            DWORD v6only = dualStack ? 0 : 1;
+            setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof v6only);
+        }
+        BOOL exclusive = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive);
+        if (bind(s, addr, addrLen) == 0 && listen(s, backlog) == 0) return s;
+        code = WSAGetLastError();
+        closesocket(s);
+        return INVALID_SOCKET;
+    };
+    if (AutoBind(bindHost)) {
+        sockaddr_in6 v6{};
+        v6.sin6_family = AF_INET6;
+        v6.sin6_port = htons(port);
+        v6.sin6_addr = in6addr_any;
+        int code = 0;
+        SOCKET s = bindAndListen(AF_INET6, reinterpret_cast<const sockaddr*>(&v6), sizeof v6, true, code);
+        if (s != INVALID_SOCKET) return s;
+        if (code != WSAEAFNOSUPPORT && code != WSAEPROTONOSUPPORT && code != WSAEINVAL) {
+            if (errorCode) *errorCode = code;
+            return INVALID_SOCKET;
+        }
+        sockaddr_in v4{};
+        v4.sin_family = AF_INET;
+        v4.sin_port = htons(port);
+        v4.sin_addr.s_addr = INADDR_ANY;
+        s = bindAndListen(AF_INET, reinterpret_cast<const sockaddr*>(&v4), sizeof v4, false, code);
+        if (errorCode) *errorCode = code;
+        return s;
+    }
+    sockaddr_storage addr{};
+    int addrLen = 0;
+    if (!ParseEndpoint(bindHost, port, addr, addrLen)) {
+        if (errorCode) *errorCode = WSAEINVAL;
+        return INVALID_SOCKET;
+    }
+    bool dualStack = false;
+    if (addr.ss_family == AF_INET6) {
+        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+        dualStack = IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) != 0;
+    }
+    int code = 0;
+    SOCKET s = bindAndListen(addr.ss_family, reinterpret_cast<const sockaddr*>(&addr), addrLen, dualStack, code);
+    if (errorCode) *errorCode = code;
+    return s;
+}
+
+bool IsIPv4LinkLocalPeer(const sockaddr* peer, int length) {
+    IN_ADDR v4{};
+    return ExtractIPv4(peer, length, v4) && LinkLocal(v4);
+}
+
+bool PeerAllowed(const std::wstring& bind, const sockaddr* peer, int length) {
+    if (!AutoBind(bind)) return true;
+    IN_ADDR v4{};
+    if (ExtractIPv4(peer, length, v4)) return LinkLocal(v4);
+    if (peer && peer->sa_family == AF_INET6 && length >= static_cast<int>(sizeof(sockaddr_in6))) {
+        const auto& v6 = reinterpret_cast<const sockaddr_in6*>(peer)->sin6_addr;
+        return IN6_IS_ADDR_LINKLOCAL(&v6) != 0;
+    }
+    return false;
+}
+
+bool PeerAllowed(const std::wstring& bind, const sockaddr_in& peer) {
+    return PeerAllowed(bind, reinterpret_cast<const sockaddr*>(&peer), sizeof peer);
+}
+
+bool HasIPv4LinkLocalAddress() {
     return AnyPreferred([](const IN_ADDR& address) { return LinkLocal(address); });
+}
+
+bool HasIPv6LinkLocalAddress() {
+    const auto buffer = ReadAdapters(AF_INET6, 0);
+    if (buffer.empty()) return false;
+    for (auto* adapter = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter; adapter = adapter->Next) {
+        if (!UsableAdapter(*adapter) || adapter->IfType != IF_TYPE_ETHERNET_CSMACD || !HardwareInterface(*adapter)) continue;
+        for (auto* entry = adapter->FirstUnicastAddress; entry; entry = entry->Next) {
+            const auto* sa = entry->Address.lpSockaddr;
+            if (!sa || sa->sa_family != AF_INET6 || entry->DadState != IpDadStatePreferred) continue;
+            const auto* v6 = reinterpret_cast<const sockaddr_in6*>(sa);
+            if (IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr)) return true;
+        }
+    }
+    return false;
+}
+
+bool HasLinkLocalAddress() {
+    return HasIPv4LinkLocalAddress() || HasIPv6LinkLocalAddress();
 }
 
 bool WiredLinkUp(uint64_t* mbps) {
@@ -99,10 +259,32 @@ bool WiredLinkUp(uint64_t* mbps) {
 }
 
 bool LocalAddressReady(const std::wstring& address) {
-    IN_ADDR wanted{};
-    if (InetPtonW(AF_INET, ListenAddress(address).c_str(), &wanted) != 1) return false;
-    if (wanted.s_addr == INADDR_ANY || wanted.S_un.S_un_b.s_b1 == 127) return true;
-    return AnyPreferred([&](const IN_ADDR& local) { return local.s_addr == wanted.s_addr; });
+    if (AutoBind(address)) return true;
+    sockaddr_storage parsed{};
+    int length = 0;
+    if (!ParseEndpoint(address, 0, parsed, length)) return false;
+    if (parsed.ss_family == AF_INET) {
+        const auto wanted = reinterpret_cast<const sockaddr_in*>(&parsed)->sin_addr;
+        if (wanted.s_addr == INADDR_ANY || wanted.S_un.S_un_b.s_b1 == 127) return true;
+        return AnyPreferred([&](const IN_ADDR& local) { return local.s_addr == wanted.s_addr; });
+    }
+    if (parsed.ss_family == AF_INET6) {
+        const auto* wanted = reinterpret_cast<const sockaddr_in6*>(&parsed);
+        if (IN6_IS_ADDR_UNSPECIFIED(&wanted->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&wanted->sin6_addr)) return true;
+        PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+        if (GetUnicastIpAddressTable(AF_INET6, &table) != NO_ERROR) return true;
+        bool found = false;
+        for (ULONG i = 0; i < table->NumEntries && !found; ++i) {
+            const auto& row = table->Table[i];
+            if (row.DadState != IpDadStatePreferred) continue;
+            if (memcmp(&row.Address.Ipv6.sin6_addr, &wanted->sin6_addr, sizeof(IN6_ADDR)) != 0) continue;
+            if (wanted->sin6_scope_id != 0 && row.InterfaceIndex != wanted->sin6_scope_id) continue;
+            found = true;
+        }
+        FreeMibTable(table);
+        return found;
+    }
+    return false;
 }
 
 std::wstring SourceIPv4Address(const std::wstring& peer) {

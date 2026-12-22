@@ -30,7 +30,7 @@ void ProxyServer::TunnelLoop(const std::wstring& bind, uint16_t port) {
     std::string lastError;
     while (tasks_.running) {
         int code = 0;
-        auto listener = net::LocalAddressReady(bind) ? proxy::Listen(tasks_, net::ListenAddress(bind), port, &code) : proxy::Peer{};
+        auto listener = net::LocalAddressReady(bind) ? proxy::Listen(tasks_, bind, port, &code) : proxy::Peer{};
         if (!listener) {
             const auto error = net::BindError(bind, port, code ? code : WSAEADDRNOTAVAIL);
             if (error != lastError) LogLine("内网代理被控端通道暂不可用：%s，稍后自动重试", error.c_str());
@@ -71,11 +71,11 @@ void ProxyServer::AcceptLoop(const proxy::Peer& listener, net::AddressWatch* wat
     while (tasks_.running) {
         if (watch && watch->Lost()) return;
         if (!proxy::Ready(listener->value, false, 200)) continue;
-        sockaddr_in from{};
+        sockaddr_storage from{};
         int fromLength = sizeof from;
         auto peer = tasks_.Track(accept(listener->value, reinterpret_cast<sockaddr*>(&from), &fromLength));
         if (!peer) continue;
-        if (tunnel && !net::PeerAllowed(tunnelBind_, from)) continue;  // 离开作用域即关闭
+        if (tunnel && !net::PeerAllowed(tunnelBind_, reinterpret_cast<const sockaddr*>(&from), fromLength)) continue;  // 离开作用域即关闭
         proxy::Timeout(peer->value, 5000);
         tasks_.Run([this, peer, tunnel] {
             if (!tunnel) { Serve(peer, tasks_); return; }

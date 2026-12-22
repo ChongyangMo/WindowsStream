@@ -58,11 +58,11 @@ void UpdateServer::Start(const std::wstring& bindAddress, uint16_t port, const s
                 const int selected = select(0, &readable, nullptr, nullptr, &timeout);
                 if (selected == SOCKET_ERROR) { LogLine("远程升级服务监听中断：%d，重新监听", WSAGetLastError()); break; }
                 if (!selected) continue;
-                sockaddr_in from{};
+                sockaddr_storage from{};
                 int fromLength = sizeof from;
                 SOCKET peer = accept(listener, reinterpret_cast<sockaddr*>(&from), &fromLength);
                 if (peer == INVALID_SOCKET) continue;
-                if (!net::PeerAllowed(bindAddress, from)) { closesocket(peer); continue; }
+                if (!net::PeerAllowed(bindAddress, reinterpret_cast<const sockaddr*>(&from), fromLength)) { closesocket(peer); continue; }
                 DWORD milliseconds = 5000;
                 setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&milliseconds), sizeof milliseconds);
                 setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&milliseconds), sizeof milliseconds);
@@ -74,19 +74,14 @@ void UpdateServer::Start(const std::wstring& bindAddress, uint16_t port, const s
     });
 }
 SOCKET UpdateServer::Listen(const std::wstring& bindAddress, uint16_t port, std::string& lastError) {
-    sockaddr_in address{};
-    address.sin_family = AF_INET; address.sin_port = htons(port);
     std::string error;
-    SOCKET listener = INVALID_SOCKET;
-    if (InetPtonW(AF_INET, net::ListenAddress(bindAddress).c_str(), &address.sin_addr) != 1) error = "升级服务监听地址必须是 IPv4 地址或 auto";
+    int code = 0;
+    if (!net::AutoBind(bindAddress) && !net::IsNumericAddress(bindAddress)) error = "升级服务监听地址必须是 IP 地址或 auto";
     else if (!net::LocalAddressReady(bindAddress)) error = net::BindError(bindAddress, port, WSAEADDRNOTAVAIL);
-    else if ((listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET) error = "无法创建升级服务套接字";
     else {
-        BOOL exclusive = TRUE;
-        setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive);
-        if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0 && listen(listener, 4) == 0) return listener;
-        error = net::BindError(bindAddress, port, WSAGetLastError());
-        closesocket(listener);
+        SOCKET listener = net::CreateTcpListener(bindAddress, port, 4, &code);
+        if (listener != INVALID_SOCKET) return listener;
+        error = net::BindError(bindAddress, port, code);
     }
     if (error != lastError) LogLine("远程升级服务暂不可用：%s，稍后自动重试", error.c_str());
     lastError = error;

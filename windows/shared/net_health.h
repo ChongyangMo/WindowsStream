@@ -21,11 +21,19 @@ private:
 };
 // 绑定失败原因，地址缺失与端口占用分开提示。
 std::string BindError(const std::wstring& address, uint16_t port, int code);
-// bind_host=auto：监听全部地址，只接受网线链路本地网段 169.254.0.0/16 的对端，本机地址变化不影响监听。
+// bind_host=auto：监听全部地址（IPv4/IPv6 双栈），只接受链路本地网段（169.254.0.0/16 与 fe80::/10）的对端，本机地址变化不影响监听。
 bool AutoBind(const std::wstring& bind);
 std::wstring ListenAddress(const std::wstring& bind);
+bool ParseEndpoint(const std::wstring& host, uint16_t port, sockaddr_storage& address, int& length);
+bool IsNumericAddress(const std::wstring& host);
+std::wstring FormatAddress(const sockaddr* address, int length);
+SOCKET CreateTcpListener(const std::wstring& bindHost, uint16_t port, int backlog, int* errorCode = nullptr);
+bool PeerAllowed(const std::wstring& bind, const sockaddr* peer, int length);
 bool PeerAllowed(const std::wstring& bind, const sockaddr_in& peer);
-// 本机是否有已生效的 169.254 地址；没有时被控端无法通过网线连入。
+bool IsIPv4LinkLocalPeer(const sockaddr* peer, int length);
+// 本机是否有已生效的 169.254 或有线 fe80:: 链路本地地址。
+bool HasIPv4LinkLocalAddress();
+bool HasIPv6LinkLocalAddress();
 bool HasLinkLocalAddress();
 // 本机物理有线网卡是否有链路，可选返回协商速率；对端断电、睡眠、扩展坞失电或网卡节能重协商时为 false。
 bool WiredLinkUp(uint64_t* mbps = nullptr);

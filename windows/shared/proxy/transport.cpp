@@ -79,25 +79,46 @@ bool Ready(SOCKET socket, bool write, unsigned milliseconds) {
     return select(0, write ? nullptr : &ready, write ? &ready : nullptr, nullptr, &wait) > 0;
 }
 Peer Listen(Tasks& tasks, const std::wstring& host, uint16_t port, int* error) {
-    if (error) *error = 0;
-    auto peer = tasks.Track(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (!peer) { if (error) *error = WSAGetLastError(); return {}; }
-    BOOL exclusive = TRUE;
-    setsockopt(peer->value, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive);
-    sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(port);
-    if (InetPtonW(AF_INET, host.c_str(), &address.sin_addr) != 1) { if (error) *error = WSAEINVAL; return {}; }
-    if (bind(peer->value, reinterpret_cast<sockaddr*>(&address), sizeof address) || listen(peer->value, 32)) {
-        if (error) *error = WSAGetLastError();
-        return {};
-    }
-    return peer;
+    SOCKET listener = net::CreateTcpListener(host, port, 32, error);
+    if (listener == INVALID_SOCKET) return {};
+    return tasks.Track(listener);
 }
 Peer Connect(Tasks& tasks, const std::wstring& host, uint16_t port, uint8_t& error) {
     error = 4;
+    const auto deadline = GetTickCount64() + 6000;
+    const auto tryConnect = [&](int family, const sockaddr* target, int targetLength) -> Peer {
+        auto peer = tasks.Track(socket(family, SOCK_STREAM, IPPROTO_TCP));
+        if (!peer) return {};
+        u_long nonblocking = 1; ioctlsocket(peer->value, FIONBIO, &nonblocking);
+        int result = connect(peer->value, target, targetLength);
+        if (result && WSAGetLastError() != WSAEWOULDBLOCK) return {};
+        while (result && tasks.running && GetTickCount64() < deadline) {
+            fd_set writable, failed; FD_ZERO(&writable); FD_ZERO(&failed);
+            FD_SET(peer->value, &writable); FD_SET(peer->value, &failed);
+            timeval wait{0, 200000};
+            int selected = select(0, nullptr, &writable, &failed, &wait);
+            if (selected == SOCKET_ERROR) break;
+            if (!selected) continue;
+            int code = 0, length = sizeof code;
+            if (!getsockopt(peer->value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &length) && !code) result = 0;
+            else error = code == WSAECONNREFUSED ? 5 : code == WSAENETUNREACH ? 3 : 4;
+            break;
+        }
+        if (!result && tasks.running) {
+            nonblocking = 0; ioctlsocket(peer->value, FIONBIO, &nonblocking);
+            Timeout(peer->value, 10000); error = 0;
+            return peer;
+        }
+        return {};
+    };
+    sockaddr_storage numeric{};
+    int numericLength = 0;
+    if (net::ParseEndpoint(host, port, numeric, numericLength)) {
+        return tryConnect(numeric.ss_family, reinterpret_cast<const sockaddr*>(&numeric), numericLength);
+    }
     ADDRINFOEXW hints{}; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
     ADDRINFOEXW* addresses = nullptr;
     // 域名在实际连接目标的一端解析；代理入口不查询本机 DNS。
-    const auto deadline = GetTickCount64() + 6000;
     OVERLAPPED lookup{}; lookup.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!lookup.hEvent) return {};
     HANDLE cancel = nullptr;
@@ -115,27 +136,8 @@ Peer Connect(Tasks& tasks, const std::wstring& host, uint16_t port, uint8_t& err
     if (resolved) { if (addresses) FreeAddrInfoExW(addresses); return {}; }
     Peer connected;
     for (auto address = addresses; address && tasks.running && GetTickCount64() < deadline; address = address->ai_next) {
-        auto peer = tasks.Track(socket(address->ai_family, SOCK_STREAM, IPPROTO_TCP));
-        if (!peer) continue;
-        u_long nonblocking = 1; ioctlsocket(peer->value, FIONBIO, &nonblocking);
-        int result = connect(peer->value, address->ai_addr, static_cast<int>(address->ai_addrlen));
-        if (result && WSAGetLastError() != WSAEWOULDBLOCK) continue;
-        while (result && tasks.running && GetTickCount64() < deadline) {
-            fd_set writable, failed; FD_ZERO(&writable); FD_ZERO(&failed);
-            FD_SET(peer->value, &writable); FD_SET(peer->value, &failed);
-            timeval wait{0, 200000};
-            int selected = select(0, nullptr, &writable, &failed, &wait);
-            if (selected == SOCKET_ERROR) break;
-            if (!selected) continue;
-            int code = 0, length = sizeof code;
-            if (!getsockopt(peer->value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &length) && !code) result = 0;
-            else error = code == WSAECONNREFUSED ? 5 : code == WSAENETUNREACH ? 3 : 4;
-            break;
-        }
-        if (!result && tasks.running) {
-            nonblocking = 0; ioctlsocket(peer->value, FIONBIO, &nonblocking);
-            Timeout(peer->value, 10000); connected = peer; error = 0; break;
-        }
+        connected = tryConnect(address->ai_family, address->ai_addr, static_cast<int>(address->ai_addrlen));
+        if (connected) break;
     }
     FreeAddrInfoExW(addresses);
     return connected;

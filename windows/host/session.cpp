@@ -313,8 +313,8 @@ void HostServer::Run(const HostConfig& config, HWND owner, const std::function<v
             unsigned failures = 0;
             while (running_ && !channel->Open(config, Locator().Current(), running_, progress_)) {
                 progress_.fetch_add(1, std::memory_order_relaxed);
-                // 连续三次连不上就在网线链路上寻找控制端的当前地址。
-                if (config.reverse && ++failures >= 3) Locator().Find(running_);
+                // 连续两次连不上就在网线链路上寻找控制端的当前地址。
+                if (config.reverse && ++failures >= 2) Locator().Find(running_);
                 for (int i = 0; i < 10 && running_; ++i) Sleep(100);
                 channel = std::make_shared<HostChannel>();
             }

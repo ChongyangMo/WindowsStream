@@ -23,29 +23,26 @@ HostChannel::~HostChannel() {
 }
 
 std::wstring HostChannel::LocalAddress() const {
-    sockaddr_in address{};
+    sockaddr_storage address{};
     int length = sizeof address;
-    wchar_t text[INET_ADDRSTRLEN]{};
-    if (getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0 ||
-        !InetNtopW(AF_INET, &address.sin_addr, text, INET_ADDRSTRLEN)) return {};
-    return text;
+    if (getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0) return {};
+    return net::FormatAddress(reinterpret_cast<const sockaddr*>(&address), length);
 }
 
 bool HostChannel::Open(const HostConfig& config, const std::wstring& controller, std::atomic<bool>& running,
                        std::atomic<unsigned>& progress) {
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(config.port);
-    if (InetPtonW(AF_INET, (config.reverse ? controller : config.bindHost).c_str(), &address.sin_addr) != 1) {
-        LogLine("连接地址必须是 IPv4 地址");
-        return false;
-    }
     if (config.reverse) {
-        SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_storage address{};
+        int addressLength = 0;
+        if (!net::ParseEndpoint(controller, config.port, address, addressLength)) {
+            LogLine("连接地址无效：%s", WideToUtf8(controller).c_str());
+            return false;
+        }
+        SOCKET socket = ::socket(address.ss_family, SOCK_STREAM, IPPROTO_TCP);
         if (socket == INVALID_SOCKET) return false;
         u_long nonBlocking = 1;
         ioctlsocket(socket, FIONBIO, &nonBlocking);
-        int result = connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        int result = connect(socket, reinterpret_cast<const sockaddr*>(&address), addressLength);
         if (result == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
             closesocket(socket);
             return false;
@@ -67,13 +64,10 @@ bool HostChannel::Open(const HostConfig& config, const std::wstring& controller,
         socket_ = socket;
     } else {
         if (listener_ == INVALID_SOCKET) {
-            listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (listener_ == INVALID_SOCKET) return false;
-            BOOL exclusive = TRUE;
-            setsockopt(listener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive);
-            if (bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0 || listen(listener_, 1) != 0) {
-                LogLine("监听端口失败：%d", WSAGetLastError());
-                CloseListener();
+            int code = 0;
+            listener_ = net::CreateTcpListener(config.bindHost, config.port, 1, &code);
+            if (listener_ == INVALID_SOCKET) {
+                LogLine("监听端口失败：%d", code);
                 return false;
             }
         }
