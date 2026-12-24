@@ -136,8 +136,9 @@ void LocateResponder::Start(const std::wstring& bind, uint16_t port, const std::
                 if (received <= 0 || !net::PeerAllowed(bind, reinterpret_cast<const sockaddr*>(&from), fromLength)) continue;
                 const auto answer = locate::Answer(token, request, static_cast<size_t>(received), port);
                 if (answer.empty()) continue;
-                sendto(socket, reinterpret_cast<const char*>(answer.data()), static_cast<int>(answer.size()), 0,
-                       reinterpret_cast<const sockaddr*>(&from), fromLength);
+                const auto sent = sendto(socket, reinterpret_cast<const char*>(answer.data()), static_cast<int>(answer.size()), 0,
+                                         reinterpret_cast<const sockaddr*>(&from), fromLength);
+                const int sendError = sent == SOCKET_ERROR ? WSAGetLastError() : 0;
                 // 同一来源一分钟内只记录一次，避免被控端反复寻找时刷屏。
                 const auto peerText = net::FormatAddress(reinterpret_cast<const sockaddr*>(&from), fromLength);
                 const auto loggedNow = GetTickCount64();
@@ -146,6 +147,8 @@ void LocateResponder::Start(const std::wstring& bind, uint16_t port, const std::
                         !net::HasIPv4LinkLocalAddress()) {
                         LogLine("收到 IPv4 链路发现（%s），但本机暂无 169.254 地址；更新被控端后可自动改用 IPv6 链路直连",
                                 WideToUtf8(peerText).c_str());
+                    } else if (sendError) {
+                        LogLine("发送自动发现应答失败，目标 %s，错误码 %d", WideToUtf8(peerText).c_str(), sendError);
                     } else {
                         LogLine("已应答被控端自动发现：%s", WideToUtf8(peerText).c_str());
                     }

@@ -148,7 +148,7 @@ void HostUpdateClient::Stop() {
     if (thread_.joinable()) thread_.join();
 }
 void HostUpdateClient::Start(const HostConfig& config, const std::string& bootId) {
-    if (!config.updatesEnabled || (config.updateHost.empty() && config.controllerHost.empty())) return;
+    if (!config.updatesEnabled || (!config.reverse && config.updateHost.empty() && config.controllerHost.empty())) return;
     running_ = true;
     thread_ = std::thread([this, config, bootId] {
         LogLine("自动升级检查已启动，升级连接独立于视频连接");

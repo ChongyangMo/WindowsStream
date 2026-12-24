@@ -21,14 +21,27 @@ private:
 };
 // 绑定失败原因，地址缺失与端口占用分开提示。
 std::string BindError(const std::wstring& address, uint16_t port, int code);
-// bind_host=auto：监听全部地址（IPv4/IPv6 双栈），只接受链路本地网段（169.254.0.0/16 与 fe80::/10）的对端，本机地址变化不影响监听。
+// 自动发现、连接准入和状态提示共用网卡快照。IPv4 地址、掩码和广播地址均使用网络字节序。
+struct DirectIPv4 {
+    IN_ADDR address;
+    ULONG mask;
+    UCHAR prefix;
+    ULONG Broadcast() const { return address.s_addr | ~mask; }
+};
+struct DirectLink {
+    ULONG index = 0;
+    std::vector<DirectIPv4> ipv4;
+    sockaddr_in6 ipv6{};
+};
+std::vector<DirectLink> DirectLinks();
+// bind_host=auto：双栈监听，允许链路本地地址及无网关物理有线口的同子网私有地址。
 bool AutoBind(const std::wstring& bind);
 std::wstring ListenAddress(const std::wstring& bind);
 bool ParseEndpoint(const std::wstring& host, uint16_t port, sockaddr_storage& address, int& length);
 bool IsNumericAddress(const std::wstring& host);
 std::wstring FormatAddress(const sockaddr* address, int length);
 SOCKET CreateTcpListener(const std::wstring& bindHost, uint16_t port, int backlog, int* errorCode = nullptr);
-bool PeerAllowed(const std::wstring& bind, const sockaddr* peer, int length);
+bool PeerAllowed(const std::wstring& bind, const sockaddr* peer, int length, SOCKET accepted = INVALID_SOCKET);
 bool PeerAllowed(const std::wstring& bind, const sockaddr_in& peer);
 bool IsIPv4LinkLocalPeer(const sockaddr* peer, int length);
 // 本机是否有已生效的 169.254 或有线 fe80:: 链路本地地址。

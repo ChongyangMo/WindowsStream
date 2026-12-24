@@ -21,20 +21,41 @@ function Write-SetupLog([string]$Message) {
 }
 
 function Configure-Wired {
-    $address = Read-Setting 'network_setup' 'wired_address' '169.254.155.34'
     $adapter = Read-Setting 'network_setup' 'wired_adapter' ''
-    $parsed = [Net.IPAddress]::Parse($address)
-    $bytes = $parsed.GetAddressBytes()
-    if ($parsed.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
-        $bytes[0] -ne 169 -or $bytes[1] -ne 254 -or $bytes[2] -in 0,255) {
-        throw '网线直连地址应使用 169.254.1.0 到 169.254.254.255。'
-    }
     $candidates = @(Get-NetAdapter -Physical | Where-Object {
         $_.Status -eq 'Up' -and $_.MediaType -eq '802.3' -and (!$adapter -or $_.Name -eq $adapter)
     })
     if (!$candidates.Count) { throw '未找到已连接的有线网卡，请检查网线和网卡。' }
     if ($candidates.Count -gt 1) { throw '有多个已连接的有线网卡，请在 client.ini 的 [network_setup] 中填写 wired_adapter。' }
     $nic = $candidates[0]
+    $interface = Get-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4
+    if ($interface.Dhcp -eq 'Enabled') {
+        $ports = @([int](Read-Setting 'connection' 'port' '7400'))
+        if ((Read-Setting 'updates' 'enabled' '1') -eq '1') { $ports += [int](Read-Setting 'updates' 'port' '7402') }
+        if ((Read-Setting 'proxy' 'enabled' '1') -eq '1') { $ports += [int](Read-Setting 'proxy' 'tunnel_port' '7403') }
+        if ($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }) { throw '有线连接端口无效。' }
+        foreach ($protocol in 'UDP','TCP') {
+            $name = 'WindowsStream-Wired-' + $protocol
+            $parameters = @{
+                Name=$name; Direction='Inbound'; Action='Allow'; Enabled='True'; Protocol=$protocol
+                LocalPort=$(if ($protocol -eq 'UDP') { 7401 } else { $ports })
+                InterfaceAlias=$nic.Name; RemoteAddress='LocalSubnet'; Program=$program; Profile='Any'
+            }
+            if (Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue) {
+                Set-NetFirewallRule @parameters | Out-Null
+            } else {
+                New-NetFirewallRule @parameters -DisplayName "WindowsStream 有线直连 $protocol" | Out-Null
+            }
+        }
+        return '已保留 DHCP 自动获取地址，并放行有线直连。'
+    }
+    $address = Read-Setting 'network_setup' 'wired_address' '169.254.155.34'
+    $parsed = [Net.IPAddress]::Parse($address)
+    $bytes = $parsed.GetAddressBytes()
+    if ($parsed.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+        $bytes[0] -ne 169 -or $bytes[1] -ne 254 -or $bytes[2] -in 0,255) {
+        throw '网线直连地址应使用 169.254.1.0 到 169.254.254.255。'
+    }
     $persistent = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $address -PolicyStore PersistentStore -ErrorAction SilentlyContinue
     if (!$persistent) {
         Get-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $address -ErrorAction SilentlyContinue |

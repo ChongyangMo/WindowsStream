@@ -35,7 +35,7 @@ bool LoadHostConfig(HostConfig& config, std::wstring& error) {
     }
     config.reverse = _wcsicmp(buffer, L"reverse") == 0;
     GetPrivateProfileStringW(L"connection", L"controller_host", L"", buffer, 1024, path.c_str());
-    config.controllerHost = buffer;
+    config.controllerHost = _wcsicmp(buffer, L"auto") == 0 ? L"" : buffer;
     config.updatesEnabled = GetPrivateProfileIntW(L"updates", L"enabled", 1, path.c_str()) != 0;
     // 为空时跟随自动发现得到的控制端地址。
     GetPrivateProfileStringW(L"updates", L"host", L"", buffer, 1024, path.c_str());
@@ -51,9 +51,8 @@ bool LoadHostConfig(HostConfig& config, std::wstring& error) {
     const UINT port = GetPrivateProfileIntW(L"connection", L"port", 7400, path.c_str());
     GetPrivateProfileStringW(L"connection", L"token", L"", buffer, 1024, path.c_str());
     config.token = WideToUtf8(buffer);
-    if (port < 1 || port > 65535 || config.token.size() < 32 ||
-        (config.reverse && config.controllerHost.empty())) {
-        error = L"请检查 host.ini 的连接地址、端口和口令（口令至少 32 个字节）";
+    if (port < 1 || port > 65535 || config.token.size() < 32) {
+        error = L"请检查 host.ini 的端口和口令（口令至少 32 个字节）";
         return false;
     }
     config.port = static_cast<uint16_t>(port);

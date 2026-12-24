@@ -23,6 +23,16 @@
 
 控制端右键托盘图标，打开「网络配置」，可以配置网线直连、放行或撤销 VMware 虚拟机代理的防火墙规则。选择操作后确认 Windows 管理员权限提示。配置逻辑内置于控制端 EXE。
 
+## 交换机与动态 IP
+
+控制端使用 `host=listen`、`bind_host=auto`。被控端使用 `mode=reverse`，`controller_host` 可填 `auto`、留空或保留原地址。两端须使用相同配对口令和连接端口。被控端主动发起连接，无需管理员权限。
+
+无默认网关的物理有线口支持同子网私有 IPv4，按当前掩码进行广播发现。保留 169.254 直连和 IPv6 链路本地组播，后者在同一二层网络内可跨不同 IPv4 子网。控制端换地址后，被控端会重新发现并在认证成功后记录地址。升级和代理默认跟随主连接，单独指定的地址仍优先使用。
+
+若旧版被控端无法连回，保留 B 上的 `host.ini`，只把 `windows/build/2release/host/.runtime/WindowsStreamHost.exe` 复制到 B。旧版正在运行时，从其他目录启动新文件即可触发升级。控制端应保持运行，供 B 检查升级状态。带连字符的 `WindowsStream-Host.exe` 是中转启动程序。
+
+若防火墙拦截，可在控制端选择「网络配置 → 配置网线直连」。启用 DHCP 的网卡会保留自动获取地址，仅为所选有线口的本地子网放行发现端口和启用的连接端口。
+
 在 Visual Studio 打开 `WindowsStream.slnx`，选择 `Release | x64` 并生成解决方案。也可以在 Visual Studio 开发人员终端运行以下命令。
 
 ```powershell

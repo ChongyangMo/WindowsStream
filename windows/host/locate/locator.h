@@ -15,10 +15,9 @@ private:
     std::mutex mutex_;
     std::wstring ini_, configured_, saved_, current_;
     std::string token_;
+    uint16_t port_ = 0;
     ULONGLONG nextFind_ = 0;
     unsigned misses_ = 0;
 };
 
 ControllerLocator& Locator();
-// 单次寻找：169.254 网卡广播并单播询问 known，返回首个签名正确的应答来源地址。
-std::wstring FindController(const std::string& token, const std::vector<std::wstring>& known, const std::atomic<bool>& running);

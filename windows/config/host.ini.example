@@ -1,6 +1,6 @@
 [connection]
 mode = reverse
-controller_host =
+controller_host = auto
 bind_host = 0.0.0.0
 port = 7400
 token =

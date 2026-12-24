@@ -314,7 +314,7 @@ void HostServer::Run(const HostConfig& config, HWND owner, const std::function<v
             while (running_ && !channel->Open(config, Locator().Current(), running_, progress_)) {
                 progress_.fetch_add(1, std::memory_order_relaxed);
                 // 连续两次连不上就在网线链路上寻找控制端的当前地址。
-                if (config.reverse && ++failures >= 2) Locator().Find(running_);
+                if (config.reverse && (Locator().Current().empty() || ++failures >= 2)) Locator().Find(running_);
                 for (int i = 0; i < 10 && running_; ++i) Sleep(100);
                 channel = std::make_shared<HostChannel>();
             }
@@ -342,6 +342,10 @@ void HostServer::Run(const HostConfig& config, HWND owner, const std::function<v
                     }
                 }
                 LogLine("控制连接已断开");
+            } else if (running_ && config.reverse) {
+                // DHCP 旧地址可能已分配给其他设备，TCP 可连通也要在认证失败后重新发现。
+                channel->Shutdown();
+                Locator().Find(running_);
             }
             {
                 std::lock_guard lock(mutex_);

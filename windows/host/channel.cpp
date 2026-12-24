@@ -32,6 +32,7 @@ std::wstring HostChannel::LocalAddress() const {
 bool HostChannel::Open(const HostConfig& config, const std::wstring& controller, std::atomic<bool>& running,
                        std::atomic<unsigned>& progress) {
     if (config.reverse) {
+        if (controller.empty()) return false;
         sockaddr_storage address{};
         int addressLength = 0;
         if (!net::ParseEndpoint(controller, config.port, address, addressLength)) {

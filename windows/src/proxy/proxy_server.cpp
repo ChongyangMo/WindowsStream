@@ -75,7 +75,7 @@ void ProxyServer::AcceptLoop(const proxy::Peer& listener, net::AddressWatch* wat
         int fromLength = sizeof from;
         auto peer = tasks_.Track(accept(listener->value, reinterpret_cast<sockaddr*>(&from), &fromLength));
         if (!peer) continue;
-        if (tunnel && !net::PeerAllowed(tunnelBind_, reinterpret_cast<const sockaddr*>(&from), fromLength)) continue;  // 离开作用域即关闭
+        if (tunnel && !net::PeerAllowed(tunnelBind_, reinterpret_cast<const sockaddr*>(&from), fromLength, peer->value)) continue;
         proxy::Timeout(peer->value, 5000);
         tasks_.Run([this, peer, tunnel] {
             if (!tunnel) { Serve(peer, tasks_); return; }

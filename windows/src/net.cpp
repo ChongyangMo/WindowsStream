@@ -97,28 +97,28 @@ bool Connection::AcceptReverse(const std::wstring& bindHost, uint16_t port, cons
         return false;
     }
     if (net::AutoBind(bindHost)) {
-        // 自动模式下网线链路或链路本地地址（IPv4 169.254 / IPv6 fe80::）缺失时状态变化提示一次。
         static ULONGLONG nextCheck = 0;
-        static int linkState = -1, lastSeen = -1;
+        static std::wstring previous;
         if (GetTickCount64() >= nextCheck) {
             nextCheck = GetTickCount64() + 5000;
-            const bool v4 = net::HasIPv4LinkLocalAddress();
-            const bool v6 = net::HasIPv6LinkLocalAddress();
-            const int state = (v4 || v6) ? (v4 && v6 ? 4 : v6 ? 3 : 2) : net::WiredLinkUp() ? 1 : 0;
-            // 链路刚恢复时地址还在冲突检测，连续两次相同才提示，避免短暂误报缺地址。
-            const bool stable = state == lastSeen;
-            lastSeen = state;
-            if (stable && state != linkState) {
-                static const char* const text[] = {
-                    "本机有线网卡没有链路：被控端可能已断电、睡眠，或网线/扩展坞未供电；链路恢复后被控端会自动连入",
-                    "网线已接通但本机没有链路本地地址（169.254 / fe80::），请检查网卡设置或选择「网络配置 > 配置网线直连」",
-                    "本机已有 169.254 链路地址，被控端可以通过网线连入",
-                    "本机已有 IPv6 链路本地地址，新版被控端可免配 IP 直接连入",
-                    "本机已有 IPv4/IPv6 链路本地地址，被控端可以通过网线连入"};
-                uint64_t mbps = 0;
-                if (state >= 2 && net::WiredLinkUp(&mbps) && mbps) LogLine("%s，链路 %llu Mbps", text[state], mbps);
-                else LogLine("%s", text[state]);
-                linkState = state;
+            std::wstring addresses;
+            for (const auto& link : net::DirectLinks()) {
+                for (const auto& ip : link.ipv4) {
+                    wchar_t text[INET_ADDRSTRLEN]{};
+                    if (!InetNtopW(AF_INET, &ip.address, text, INET_ADDRSTRLEN)) continue;
+                    if (!addresses.empty()) addresses += L"，";
+                    addresses += std::wstring(text) + L"/" + std::to_wstring(ip.prefix);
+                }
+                if (link.ipv6.sin6_family == AF_INET6) {
+                    if (!addresses.empty()) addresses += L"，";
+                    addresses += net::FormatAddress(reinterpret_cast<const sockaddr*>(&link.ipv6), sizeof link.ipv6);
+                }
+            }
+            const auto state = !addresses.empty() ? L"有线直连地址：" + addresses :
+                net::WiredLinkUp() ? L"网线已接通，等待可用的直连地址" : L"等待有线网卡恢复连接";
+            if (state != previous) {
+                LogLine("%s", WideToUtf8(state).c_str());
+                previous = state;
             }
         }
     }
@@ -160,7 +160,7 @@ bool Connection::AcceptReverse(const std::wstring& bindHost, uint16_t port, cons
     int length = sizeof peer;
     socket_ = accept(reverseListener_, reinterpret_cast<sockaddr*>(&peer), &length);
     if (socket_ == INVALID_SOCKET) { error = L"接收连接失败"; return false; }
-    if (!net::PeerAllowed(bindHost, reinterpret_cast<const sockaddr*>(&peer), length)) {
+    if (!net::PeerAllowed(bindHost, reinterpret_cast<const sockaddr*>(&peer), length, socket_)) {
         closesocket(socket_);
         socket_ = INVALID_SOCKET;
         error.clear();
@@ -168,7 +168,10 @@ bool Connection::AcceptReverse(const std::wstring& bindHost, uint16_t port, cons
     }
     net::KeepAlive(socket_);
     wireless_ = RouteIsWireless(reinterpret_cast<const sockaddr*>(&peer));
-    return Handshake(token, display, info, error);
+    if (!Handshake(token, display, info, error)) return false;
+    const auto address = net::FormatAddress(reinterpret_cast<const sockaddr*>(&peer), length);
+    LogLine("被控端已通过认证，来源地址：%s", WideToUtf8(address).c_str());
+    return true;
 }
 
 bool Connection::Handshake(const std::string& token, const ClientDisplay& display,

@@ -62,7 +62,7 @@ void UpdateServer::Start(const std::wstring& bindAddress, uint16_t port, const s
                 int fromLength = sizeof from;
                 SOCKET peer = accept(listener, reinterpret_cast<sockaddr*>(&from), &fromLength);
                 if (peer == INVALID_SOCKET) continue;
-                if (!net::PeerAllowed(bindAddress, reinterpret_cast<const sockaddr*>(&from), fromLength)) { closesocket(peer); continue; }
+                if (!net::PeerAllowed(bindAddress, reinterpret_cast<const sockaddr*>(&from), fromLength, peer)) { closesocket(peer); continue; }
                 DWORD milliseconds = 5000;
                 setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&milliseconds), sizeof milliseconds);
                 setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&milliseconds), sizeof milliseconds);
