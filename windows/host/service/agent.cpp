@@ -62,9 +62,27 @@ int Dispatch() {
         if (!window) return 0;
         if (eventName != L"--replace" || !IsUserAnAdmin())
             return PostMessageW(window, WM_COMMAND, kHostExitCommand, 0) ? 0 : 1;
+        DWORD targetPid = 0;
+        GetWindowThreadProcessId(window, &targetPid);
+        HANDLE process = targetPid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid) : nullptr;
+        uint64_t cookie = 0;
+        if (process) {
+            std::wstring exePath(32768, L'\0');
+            DWORD size = static_cast<DWORD>(exePath.size());
+            if (QueryFullProcessImageNameW(process, 0, exePath.data(), &size) && size) {
+                exePath.resize(size);
+                const auto iniPath = std::filesystem::path(exePath).parent_path() / L"host.ini";
+                wchar_t tokenBuf[1024]{};
+                GetPrivateProfileStringW(L"connection", L"token", L"", tokenBuf, _countof(tokenBuf), iniPath.c_str());
+                cookie = HostControlAuthCookie(WideToUtf8(tokenBuf), targetPid);
+                SecureZeroMemory(tokenBuf, sizeof tokenBuf);
+            }
+            CloseHandle(process);
+        }
         const HostUpdateLock lock(5000);
-        if (!lock) return 1;
-        return SendMessageTimeoutW(window, WM_COMMAND, MAKEWPARAM(kHostExitCommand, kHostReplacementNotification), 0,
+        if (!lock || !cookie) return 1;
+        return SendMessageTimeoutW(window, WM_COMMAND, MAKEWPARAM(kHostExitCommand, kHostReplacementNotification),
+                                   static_cast<LPARAM>(static_cast<uint32_t>(cookie)),
                                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, nullptr) ? 0 : 1;
     }
     return -1;

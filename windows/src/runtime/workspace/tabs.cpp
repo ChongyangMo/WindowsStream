@@ -89,7 +89,7 @@ void Window::CloseTab(int index) {
 void Window::Detach(int index) {
     if (index < 0 || static_cast<size_t>(index) >= tabs_.size()) return;
     auto other = new Window(base_);
-    if (!other->Create(SW_SHOWNORMAL)) return;
+    if (!other->Create(SW_SHOWNORMAL)) { delete other; return; }
     auto tab = std::move(tabs_[static_cast<size_t>(index)]);
     tabs_.erase(tabs_.begin() + index);
     if (tab.view) SetParent(tab.view, other->window_);

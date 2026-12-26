@@ -1,4 +1,5 @@
 #include "keepalive.h"
+#include "autorun.h"
 #include "awake.h"
 #include "lock_policy.h"
 #include "../config.h"
@@ -22,6 +23,21 @@ void RecoveryLog(const std::filesystem::path& root, const std::string& message) 
 }
 
 bool TakeRecoveryAttempt(const std::filesystem::path& root) {
+    // 串行化看门狗与计划任务保活对 recovery-state.ini 的并发读写，避免双倍消耗熔断配额。
+    HANDLE stateMutex = CreateMutexW(nullptr, FALSE, L"Local\\WindowsStreamRecoveryState");
+    struct MutexGuard {
+        HANDLE handle = nullptr;
+        bool locked = false;
+        ~MutexGuard() {
+            if (locked && handle) ReleaseMutex(handle);
+            if (handle) CloseHandle(handle);
+        }
+    } guard{stateMutex, false};
+    if (stateMutex) {
+        const DWORD waited = WaitForSingleObject(stateMutex, 3000);
+        guard.locked = (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED);
+        if (!guard.locked) return false;
+    }
     constexpr ULONGLONG window = 10 * 60 * 1000;
     const auto path = root / L".windowsstream-runtime" / L"recovery-state.ini";
     wchar_t value[32]{};
@@ -119,6 +135,15 @@ int RunRecovery(DWORD parentId, uint64_t created, HANDLE parent, HANDLE stop, HA
         HANDLE active = OpenMutexW(SYNCHRONIZE, FALSE, kHostInstanceMutex);
         if (active) { CloseHandle(active); return 0; }
         if (!TakeRecoveryAttempt(root)) return 0;
+        HostConfig autoCfg;
+        ReadHostAutoStart(ini, autoCfg);
+        if (autoCfg.relayAutoStart) {
+            SetRuntimeDirectory(root.wstring());
+            if (LaunchRelayAutoStart() == 0) {
+                RecoveryLog(root, "已通过中转自启链重新拉起被控端与桥接器");
+                return 0;
+            }
+        }
         std::wstring command = L"\"" + target.wstring() + L"\"";
         if (HostIsAdministrator()) command += L" " + std::wstring(kHostAdministratorSession);
         command += L" --background";

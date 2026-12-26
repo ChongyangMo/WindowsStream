@@ -21,11 +21,18 @@ bool Launch(const std::filesystem::path& target, const std::wstring& arguments, 
     return CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
                           target.parent_path().c_str(), &startup, &process) != FALSE;
 }
-BOOL CALLBACK CloseWindow(HWND window, LPARAM pid) {
+struct CloseContext {
+    DWORD pid = 0;
+    uint64_t cookie = 0;
+};
+BOOL CALLBACK CloseWindow(HWND window, LPARAM param) {
+    const auto* ctx = reinterpret_cast<const CloseContext*>(param);
     DWORD owner = 0;
     GetWindowThreadProcessId(window, &owner);
-    if (owner == static_cast<DWORD>(pid)) {
-        PostMessageW(window, kHostExitForUpdate, 0, 0);
+    if (ctx && owner == ctx->pid) {
+        PostMessageW(window, kHostExitForUpdate,
+                     static_cast<WPARAM>(static_cast<uint32_t>(ctx->cookie)),
+                     static_cast<LPARAM>(static_cast<uint32_t>(ctx->cookie >> 32)));
         PostMessageW(window, WM_CLOSE, 0, 0);  // 兼容尚未加入托盘的旧版本。
     }
     return TRUE;
@@ -80,18 +87,21 @@ int Apply(const std::wstring& ticketText) {
         if (!valid || creation != expectedCreation || !std::filesystem::equivalent(target, parentPath, error) || error) {
             CloseHandle(parent); return 4;
         }
-        EnumWindows(CloseWindow, parentId);
+        CloseContext closeCtx{parentId, HostControlAuthCookie(WideToUtf8(tokenText), parentId)};
+        EnumWindows(CloseWindow, reinterpret_cast<LPARAM>(&closeCtx));
         if (WaitForSingleObject(parent, 15000) == WAIT_TIMEOUT) {
             // 只结束已验证路径和创建时间的本次被控端，视频驱动卡住时也能恢复升级。
             if (!TerminateProcess(parent, 0) || WaitForSingleObject(parent, 5000) != WAIT_OBJECT_0) { CloseHandle(parent); return 5; }
         }
         CloseHandle(parent);
     } else if (GetLastError() != ERROR_INVALID_PARAMETER) return 4;
+    const std::wstring restoreArgs = GetPrivateProfileIntW(L"background", L"start_hidden", 1, (root / L"host.ini").c_str())
+        ? L" --background" : L"";
     if (!ReplaceFileW(target.c_str(), payload.c_str(), backup.c_str(), 0, nullptr, nullptr)) {
         State(root, L"替换失败，保留旧版", digest, true);
         RestoreDormantScreenSaver(root);
         PROCESS_INFORMATION restored{};
-        if (Launch(target, L"", restored)) { CloseHandle(restored.hProcess); CloseHandle(restored.hThread); }
+        if (Launch(target, restoreArgs, restored)) { CloseHandle(restored.hProcess); CloseHandle(restored.hThread); }
         return 6;
     }
     PROCESS_INFORMATION child{};
@@ -119,7 +129,7 @@ int Apply(const std::wstring& ticketText) {
     }
     RestoreDormantScreenSaver(root);
     PROCESS_INFORMATION restored{};
-    if (Launch(target, L"", restored)) { CloseHandle(restored.hProcess); CloseHandle(restored.hThread); }
+    if (Launch(target, restoreArgs, restored)) { CloseHandle(restored.hProcess); CloseHandle(restored.hThread); }
     return 8;
 }
 }

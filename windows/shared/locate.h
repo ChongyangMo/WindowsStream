@@ -1,5 +1,5 @@
 #pragma once
-#include "../src/common.h"
+#include "common.h"
 
 // 反向模式自动发现：被控端广播寻找控制端，请求与应答都用配对口令签名。
 namespace locate {

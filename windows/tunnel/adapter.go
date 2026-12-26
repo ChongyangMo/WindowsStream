@@ -10,19 +10,16 @@ import (
 	"net/netip"
 )
 
-var targetPrefix = netip.MustParsePrefix("10.18.0.0/16")
-
 type virtualAdapter struct {
 	adapter *wintun.Adapter
 	session wintun.Session
 	luid    winipcfg.LUID
 	address netip.Prefix
-	routed  bool
+	routes  []netip.Prefix
 	started bool
 }
 
 func openAdapter(c config) (*virtualAdapter, error) {
-	// 只创建本程序专用网卡；同名网卡存在时拒绝接管，避免改动其他 VPN。
 	if old, e := net.InterfaceByName(c.name); e == nil && old != nil {
 		return nil, fmt.Errorf("同名虚拟网卡已存在，请先关闭另一实例")
 	}
@@ -74,21 +71,24 @@ func openAdapter(c config) (*virtualAdapter, error) {
 		return nil, e
 	}
 	v.started = true
-	if e = v.luid.AddRoute(targetPrefix, netip.IPv4Unspecified(), 0); e != nil {
-		return nil, e
+	for _, prefix := range c.networks {
+		if e = v.luid.AddRoute(prefix, netip.IPv4Unspecified(), 0); e != nil {
+			return nil, e
+		}
+		v.routes = append(v.routes, prefix)
 	}
-	v.routed = true
-	log.Printf("IP 隧道路由已启用：%s，经虚拟网卡 %s，MTU %d", targetPrefix, c.name, c.mtu)
+	log.Printf("IP 隧道路由已启用：%v，经虚拟网卡 %s，MTU %d", v.routes, c.name, c.mtu)
 	ok = true
 	return v, nil
 }
+
 func (v *virtualAdapter) Close() {
-	if v.routed {
-		if e := v.luid.DeleteRoute(targetPrefix, netip.IPv4Unspecified()); e != nil {
-			log.Printf("删除专用内网路由失败：%v", e)
+	for _, prefix := range v.routes {
+		if e := v.luid.DeleteRoute(prefix, netip.IPv4Unspecified()); e != nil {
+			log.Printf("删除专用内网路由失败：%s，%v", prefix, e)
 		}
-		v.routed = false
 	}
+	v.routes = nil
 	if e := v.luid.DeleteIPAddress(v.address); e != nil {
 		log.Printf("清理虚拟网卡地址：%v", e)
 	}

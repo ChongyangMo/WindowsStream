@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -14,9 +16,15 @@ import (
 var profileRead = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetPrivateProfileStringW")
 var profileWrite = windows.NewLazySystemDLL("kernel32.dll").NewProc("WritePrivateProfileStringW")
 
+var (
+	networksMu       sync.RWMutex
+	configuredRoutes = []netip.Prefix{netip.MustParsePrefix("10.18.0.0/16")}
+)
+
 type config struct {
 	path, state, endpoint, name string
 	address                     netip.Prefix
+	networks                    []netip.Prefix
 	mtu                         uint32
 }
 
@@ -32,6 +40,7 @@ func ini(path, section, key, fallback string) string {
 	}
 	return windows.UTF16ToString(b[:n])
 }
+
 func state(path, status, message string) {
 	for key, value := range map[string]string{"status": status, "message": message, "process": strconv.Itoa(syscall.Getpid())} {
 		p, _ := windows.UTF16PtrFromString(path)
@@ -41,6 +50,7 @@ func state(path, status, message string) {
 		profileWrite.Call(uintptr(unsafe.Pointer(s)), uintptr(unsafe.Pointer(k)), uintptr(unsafe.Pointer(v)), uintptr(unsafe.Pointer(p)))
 	}
 }
+
 func load(path string) (config, error) {
 	c := config{path: path, state: filepath.Join(filepath.Dir(path), ".windowsstream-tunnel.ini"), name: "WindowsStream"}
 	port, err := strconv.Atoi(ini(path, "proxy", "local_port", "1080"))
@@ -48,6 +58,25 @@ func load(path string) (config, error) {
 		return c, fmt.Errorf("本机转发端口无效")
 	}
 	c.endpoint = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	rawNetworks := ini(path, "intranet", "networks", "10.18.0.0/16")
+	for _, part := range strings.Split(rawNetworks, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(part)
+		if err != nil || !prefix.Addr().Is4() || prefix.Bits() < 8 || prefix.Bits() > 32 {
+			return c, fmt.Errorf("内网网段配置无效：%s", part)
+		}
+		c.networks = append(c.networks, prefix.Masked())
+	}
+	if len(c.networks) == 0 {
+		return c, fmt.Errorf("未配置有效的内网 IPv4 网段")
+	}
+	networksMu.Lock()
+	configuredRoutes = append([]netip.Prefix(nil), c.networks...)
+	networksMu.Unlock()
+
 	c.address, err = netip.ParsePrefix(ini(path, "intranet", "tun_address", "172.31.255.1/30"))
 	if err != nil || !c.address.Addr().Is4() || c.address.Bits() != 30 || internal(c.address.Addr()) {
 		return c, fmt.Errorf("虚拟网卡地址必须为内网目标以外的 IPv4 /30 地址")
@@ -57,10 +86,16 @@ func load(path string) (config, error) {
 		return c, fmt.Errorf("虚拟网卡 MTU 必须为 576 到 1500")
 	}
 	c.mtu = uint32(n)
-	// 本版只把用户指定的 10.18 网段导入 IP 隧道，不创建默认路由。
-	if ini(path, "intranet", "networks", "10.18.0.0/16") != "10.18.0.0/16" {
-		return c, fmt.Errorf("当前 IP 隧道仅支持 10.18.0.0/16，其他规则仍可使用网页分流")
-	}
 	return c, nil
 }
-func internal(ip netip.Addr) bool { return netip.MustParsePrefix("10.18.0.0/16").Contains(ip) }
+
+func internal(ip netip.Addr) bool {
+	networksMu.RLock()
+	defer networksMu.RUnlock()
+	for _, prefix := range configuredRoutes {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}

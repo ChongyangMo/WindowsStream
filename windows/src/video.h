@@ -7,10 +7,10 @@
 #include <deque>
 #include <dxgi1_6.h>
 #include <functional>
-#include <map>
 #include <mfapi.h>
 #include <mftransform.h>
 #include <thread>
+#include <vector>
 
 struct EncodedFrame {
     std::vector<uint8_t> data;
@@ -36,7 +36,7 @@ struct VideoStats {
     uint32_t decodeBatches = 0, renderSamples = 0, queueSamples = 0, maxQueue = 0, decodeErrors = 0;
 };
 
-// 硬件解码（Media Foundation H.264，低延迟模式）+ D3D11 视频处理器 + 无损图块覆盖层 + 翻转模型交换链。
+// 硬件解码（自动兼容软件解码回退）+ D3D11 视频处理器 + 无损图块覆盖层 + 翻转模型交换链。
 // 解码、无损图块上传和渲染都在专用线程上按到达顺序处理；每批只显示最新一帧，不排队。
 class VideoPipeline {
 public:
@@ -66,13 +66,22 @@ private:
         EncodedFrame frame;
         std::vector<uint8_t> payload;
     };
+    struct CachedInputView {
+        ComPtr<ID3D11Texture2D> texture;
+        UINT subresource = 0;
+        ComPtr<ID3D11VideoProcessorInputView> view;
+    };
 
     void Run();
+    bool CreateDeviceResources();
+    void ReleaseDeviceResources();
+    bool RecoverDevice();
     bool CreateDecoder();
     bool SetOutputType();
     bool CreateOverlayPipeline();
     bool Decode(const EncodedFrame& frame, ComPtr<IMFSample>& latest);
     bool DrainOutput(ComPtr<IMFSample>& latest);
+    bool UploadSoftwareNv12(IMFSample* sample, ComPtr<ID3D11Texture2D>& texture, UINT& subresource);
     void ApplyDirty(const EncodedFrame& frame);
     void ApplyLossless(const std::vector<uint8_t>& payload);
     void ResetOverlayState(int width, int height, int tileSize);
@@ -91,17 +100,25 @@ private:
     ComPtr<ID3D11VideoContext> videoContext_;
     ComPtr<IDXGISwapChain1> swapChain_;
     bool tearing_ = false;
+    bool softwareDecode_ = false;
+    bool mfStarted_ = false;
 
     ComPtr<IMFDXGIDeviceManager> deviceManager_;
     UINT resetToken_ = 0;
     ComPtr<IMFTransform> decoder_;
     RECT displayAperture_{};
+    UINT decodeWidth_ = 0, decodeHeight_ = 0;
+    LONG decodeStride_ = 0;
+
+    ComPtr<ID3D11Texture2D> softwareNv12_;
+    UINT softwareNv12W_ = 0, softwareNv12H_ = 0;
+    std::vector<uint8_t> softwareUpload_;
 
     ComPtr<ID3D11VideoProcessorEnumerator> processorEnum_;
     ComPtr<ID3D11VideoProcessor> processor_;
     ComPtr<ID3D11VideoProcessorOutputView> outputView_;
     ComPtr<ID3D11RenderTargetView> backBufferView_;
-    std::map<std::pair<ID3D11Texture2D*, UINT>, ComPtr<ID3D11VideoProcessorInputView>> inputViews_;
+    std::vector<CachedInputView> inputViews_;
     UINT processorWidth_ = 0, processorHeight_ = 0;
     UINT backWidth_ = 0, backHeight_ = 0;
     ComPtr<IMFSample> lastSample_;

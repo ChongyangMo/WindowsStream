@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../src/common.h"
+#include "common.h"
 
 namespace filedrag {
 constexpr uint16_t kMaxFiles = 256;

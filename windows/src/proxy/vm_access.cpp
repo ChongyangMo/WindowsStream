@@ -68,19 +68,34 @@ void VmAccess::Loop(uint16_t port, const Handler& handler) {
                 LogLine("虚拟机代理已监听：%s:%u，仅接受该虚拟网卡同网段的连接", WideToUtf8(network.address).c_str(), port);
             }
         }
+        if (listeners.empty()) {
+            Sleep(100);
+            continue;
+        }
+        // 使用 select 批量等待并排空全部就绪连接，消除原先每 100ms 仅接收 1 条连接的 10 conn/s 吞吐上限。
+        fd_set readable;
+        FD_ZERO(&readable);
+        for (const auto& listener : listeners) FD_SET(listener.peer->value, &readable);
+        timeval wait{0, 100000};
+        const int selected = select(0, &readable, nullptr, nullptr, &wait);
+        if (selected <= 0) continue;
         for (const auto& listener : listeners) {
             if (!running_ || !enabled_) break;
-            if (!Ready(listener.peer->value, false, 0)) continue;
-            sockaddr_in from{}; int size = sizeof from;
-            auto peer = requests_.Track(accept(listener.peer->value, reinterpret_cast<sockaddr*>(&from), &size));
-            if (!peer || !listener.network.Allows(from)) continue;
-            // accept 继承监听器的非阻塞状态，现有请求解析使用阻塞读和超时。
-            u_long nonblocking = 0;
-            if (ioctlsocket(peer->value, FIONBIO, &nonblocking)) continue;
-            Timeout(peer->value, 5000);
-            requests_.Run([this, peer, handler] { if (enabled_) handler(peer, requests_); });
+            if (!FD_ISSET(listener.peer->value, &readable)) continue;
+            for (int batch = 0; batch < 32 && running_ && enabled_; ++batch) {
+                sockaddr_in from{}; int size = sizeof from;
+                SOCKET accepted = accept(listener.peer->value, reinterpret_cast<sockaddr*>(&from), &size);
+                if (accepted == INVALID_SOCKET) break;
+                auto peer = requests_.Track(accepted);
+                if (!peer || !listener.network.Allows(from)) continue;
+                u_long nonblocking = 0;
+                if (ioctlsocket(peer->value, FIONBIO, &nonblocking)) continue;
+                Timeout(peer->value, 5000);
+                if (!requests_.Run([this, peer, handler] { if (enabled_) handler(peer, requests_); })) {
+                    LogLine("虚拟机代理并发任务已达上限，拒绝新连接");
+                }
+            }
         }
-        Sleep(100);
     }
 }
 }

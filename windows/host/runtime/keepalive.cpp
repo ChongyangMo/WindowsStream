@@ -22,6 +22,16 @@ std::filesystem::path PrepareKeepAliveProgram() {
     if (!updates::LoadPackage(helper, existing) || !SecureEqual(existing.hash.data(), package.hash.data(), 32)) {
         if (!CopyFileW(module.c_str(), helper.c_str(), FALSE)) return {};
     }
+    // 清理过期的历史守护目录，避免反复升级后磁盘副本无限堆积。
+    const auto runtimeRoot = root / L".windowsstream-runtime";
+    const auto keepName = Utf8ToWide(hash);
+    for (const auto& entry : std::filesystem::directory_iterator(runtimeRoot, error)) {
+        if (error) break;
+        if (entry.is_directory(error) && entry.path().filename() != keepName) {
+            std::error_code removeError;
+            std::filesystem::remove_all(entry.path(), removeError);
+        }
+    }
     return helper;
 }
 

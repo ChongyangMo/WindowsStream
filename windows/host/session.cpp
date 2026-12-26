@@ -159,6 +159,9 @@ bool Serve(HostChannel& channel, FrameStream& stream, const HostConfig& config,
     StreamPacer pacer;
     uint64_t next = NowMicros();
     uint64_t lastClipboard = 0, lastCursor = 0, lastStats = next, frames = 0, bytes = 0, sendMicros = 0;
+    int targetBitrate = config.bitrateMbps;
+    int currentBitrate = stream.BitrateMbps() > 0 ? stream.BitrateMbps() : config.bitrateMbps;
+    int stableWindows = 0;
     const uint64_t interval = 1000000 / stream.Fps();
     bool videoFailed = false, networkFailed = false;
     auto captureStatus = CaptureStatus::Ready;
@@ -239,6 +242,26 @@ bool Serve(HostChannel& channel, FrameStream& stream, const HostConfig& config,
             sample.skipped = static_cast<uint32_t>(metrics.skipped);
             auto encodedTelemetry = EncodeTelemetry(sample);
             if (!channel.Send(MsgTelemetry, encodedTelemetry)) break;
+            // 根据平均发送耗时动态调整硬件编码码率，在弱网或中转场景避免缓冲积压与卡顿。
+            if (stream.BitrateMbps() > 0 && frames > 0) {
+                const uint64_t avgSendUs = sendMicros / frames;
+                if (avgSendUs > 15000) {
+                    stableWindows = 0;
+                    const int nextBitrate = std::max(2, currentBitrate * 3 / 4);
+                    if (nextBitrate < currentBitrate) {
+                        currentBitrate = nextBitrate;
+                        stream.AdjustBitrate(currentBitrate);
+                    }
+                } else if (avgSendUs < 3000 && currentBitrate < targetBitrate) {
+                    if (++stableWindows >= 3) {
+                        stableWindows = 0;
+                        currentBitrate = std::min(targetBitrate, currentBitrate + std::max(2, (targetBitrate - currentBitrate) / 2));
+                        stream.AdjustBitrate(currentBitrate);
+                    }
+                } else {
+                    stableWindows = 0;
+                }
+            }
             char message[1024]{};
             snprintf(message, sizeof message,
                 "视频统计：采集 %.1f 帧每秒，提交 %.1f，输出 %.1f，%.1f Mbps；采集 %s，提交调用 %s，采集到编码输出 %s，发送 %s；背压跳过 %llu，待编码 %u",

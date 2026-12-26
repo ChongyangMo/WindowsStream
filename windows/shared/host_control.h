@@ -1,5 +1,6 @@
 #pragma once
-#include "../src/common.h"
+#include "common.h"
+#include "crypto.h"
 
 constexpr UINT kHostShowWindow = WM_APP + 21;
 constexpr UINT kHostExitForUpdate = WM_APP + 22;
@@ -8,6 +9,28 @@ constexpr UINT kHostElevateCommand = 41005;
 constexpr WORD kHostReplacementNotification = 1;
 inline constexpr wchar_t kHostInstanceMutex[] = L"Local\\WindowsStreamHost";
 inline constexpr wchar_t kHostAdministratorSession[] = L"--administrator-session";
+
+// 基于共享口令与目标进程 PID 派生 64 位控制鉴权码，防止未授权进程发送退出消息绕过退出密码。
+inline uint64_t HostControlAuthCookie(const std::string& token, DWORD targetPid) {
+    if (token.size() < 32 || !targetPid) return 0;
+    Writer material;
+    constexpr char domain[] = "windowsstream-host-control-v1";
+    material.append(domain, sizeof(domain) - 1);
+    material.u32(targetPid);
+    uint8_t digest[32]{};
+    if (!HmacSha256(token, material.bytes.data(), material.bytes.size(), digest)) return 0;
+    const uint64_t value = ReadU64(digest);
+    SecureZeroMemory(digest, sizeof digest);
+    return value ? value : 1;
+}
+
+inline bool VerifyHostControlAuth(const std::string& token, DWORD targetPid, WPARAM wParam, LPARAM lParam) {
+    const uint64_t expected = HostControlAuthCookie(token, targetPid);
+    if (!expected) return false;
+    const uint64_t received = (static_cast<uint64_t>(static_cast<uint32_t>(wParam))) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(lParam)) << 32);
+    return received == expected;
+}
 
 // 恢复与升级共用此锁，避免同时终止或启动同一个被控端。
 class HostUpdateLock {

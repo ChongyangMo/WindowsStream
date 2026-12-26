@@ -19,15 +19,32 @@ import (
 //go:embed payload.zip
 var payload []byte
 
+func payloadComplete(app string, archive *zip.Reader) bool {
+	for _, entry := range archive.File {
+		if entry.Name != filepath.Base(entry.Name) || !entry.Mode().IsRegular() {
+			return false
+		}
+		info, err := os.Stat(filepath.Join(app, entry.Name))
+		if err != nil || !info.Mode().IsRegular() || uint64(info.Size()) != entry.UncompressedSize64 {
+			return false
+		}
+	}
+	return true
+}
+
 func installPayload(root string) (string, error) {
 	digest := sha256.Sum256(payload)
 	app := filepath.Join(root, "runtime-"+hex.EncodeToString(digest[:12]))
-	if entry, err := os.Stat(app); err == nil && entry.IsDir() {
-		return app, nil
-	}
 	archive, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
 	if err != nil {
 		return "", err
+	}
+	if entry, err := os.Stat(app); err == nil && entry.IsDir() {
+		// 复核解压目录内每个关键文件存在且大小匹配，防止杀软隔离单个文件导致无法启动。
+		if payloadComplete(app, archive) {
+			return app, nil
+		}
+		_ = os.RemoveAll(app)
 	}
 	stage, err := os.MkdirTemp(root, "runtime-stage-")
 	if err != nil {

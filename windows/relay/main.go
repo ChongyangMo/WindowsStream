@@ -6,16 +6,74 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
-type relayLog struct{ last string }
+type relayLog struct {
+	mu   sync.Mutex
+	last string
+}
 
 func (state *relayLog) changed(message string) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	if state.last != message {
 		log.Println(message)
 		state.last = message
 	}
+}
+
+type rotatingLog struct {
+	mu      sync.Mutex
+	path    string
+	prev    string
+	maxSize int64
+	file    *os.File
+}
+
+func newRotatingLog(path string, maxSize int64) (*rotatingLog, error) {
+	ext := filepath.Ext(path)
+	prev := path + ".previous"
+	if ext != "" {
+		prev = path[:len(path)-len(ext)] + ".previous" + ext
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	return &rotatingLog{path: path, prev: prev, maxSize: maxSize, file: f}, nil
+}
+
+func (r *rotatingLog) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.file == nil {
+		return 0, os.ErrClosed
+	}
+	if info, err := r.file.Stat(); err == nil && info.Size() > r.maxSize {
+		_ = r.file.Close()
+		_ = os.Remove(r.prev)
+		_ = os.Rename(r.path, r.prev)
+		if next, err := os.OpenFile(r.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+			r.file = next
+		} else {
+			r.file = nil
+			return 0, err
+		}
+	}
+	return r.file.Write(p)
+}
+
+func (r *rotatingLog) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.file == nil {
+		return nil
+	}
+	err := r.file.Close()
+	r.file = nil
+	return err
 }
 
 func serveHost(c config) {
@@ -83,14 +141,33 @@ func serveViewer(c config, announcePort bool) error {
 	}
 	log.Println("控制端中转已就绪")
 	var state relayLog
+	var activeMu sync.Mutex
+	var activeLocal net.Conn
 	for {
 		local, err := listener.Accept()
 		if err != nil {
 			return err
 		}
-		if err := viewerConnection(c, local, &state); err != nil {
-			state.changed("控制端中转连接失败：" + err.Error())
+		// 异步处理新连接并主动回收可能僵死的旧本地连接，避免串行阻塞后续重连。
+		activeMu.Lock()
+		prev := activeLocal
+		activeLocal = local
+		activeMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
 		}
+		go func(conn net.Conn) {
+			defer func() {
+				activeMu.Lock()
+				if activeLocal == conn {
+					activeLocal = nil
+				}
+				activeMu.Unlock()
+			}()
+			if err := viewerConnection(c, conn, &state); err != nil {
+				state.changed("控制端中转连接失败：" + err.Error())
+			}
+		}(local)
 	}
 }
 
@@ -133,12 +210,12 @@ func main() {
 	} else if len(os.Args) != 1 {
 		log.Fatal("中转组件启动参数无效")
 	}
-	file, err := os.OpenFile(filepath.Join(root, "relay.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	rotator, err := newRotatingLog(filepath.Join(root, "relay.log"), 4*1024*1024)
 	if err != nil {
 		log.Fatal("无法打开中转日志：", err)
 	}
-	defer file.Close()
-	log.SetOutput(file)
+	defer rotator.Close()
+	log.SetOutput(rotator)
 	c, err := loadConfig(configPath)
 	if err != nil {
 		log.Fatal("读取中转配置失败：", err)

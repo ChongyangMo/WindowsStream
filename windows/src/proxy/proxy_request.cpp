@@ -62,11 +62,7 @@ bool Socks(SOCKET socket, Request& request) {
 bool Http(SOCKET socket, uint8_t first, Request& request) {
     std::string header(1, static_cast<char>(first));
     const auto deadline = GetTickCount64() + 5000;
-    while (!header.ends_with("\r\n\r\n")) {
-        char byte = 0;
-        if (header.size() >= 32768 || GetTickCount64() >= deadline || !Read(socket, &byte, 1) || byte == '\0') return false;
-        header += byte;
-    }
+    if (!ReadHttpHeader(socket, header, 32768, deadline)) return false;
     std::istringstream lines(header);
     std::string method, target, version, line;
     if (!(lines >> method >> target >> version) || (version != "HTTP/1.1" && version != "HTTP/1.0")) return false;

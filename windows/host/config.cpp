@@ -1,4 +1,6 @@
 #include "config.h"
+#include "../shared/crypto.h"
+#include "../shared/update_package.h"
 #include <filesystem>
 
 bool HostIsAdministrator() {
@@ -85,10 +87,29 @@ bool LoadHostConfig(HostConfig& config, std::wstring& error) {
     config.tray = GetPrivateProfileIntW(L"background", L"tray", 1, path.c_str()) != 0;
     config.startHidden = GetPrivateProfileIntW(L"background", L"start_hidden", 1, path.c_str()) != 0;
     config.keepAwake = GetPrivateProfileIntW(L"background", L"keep_awake", 1, path.c_str()) != 0;
-    config.disableManualLock = GetPrivateProfileIntW(L"background", L"disable_manual_lock", 1, path.c_str()) != 0;
+    // 默认不再改写系统 DisableLockWorkstation 注册表，避免异常退出后本机 Win+L 永久失效；如需禁用可在 host.ini 显式配置。
+    config.disableManualLock = GetPrivateProfileIntW(L"background", L"disable_manual_lock", 0, path.c_str()) != 0;
     config.watchdog = GetPrivateProfileIntW(L"background", L"watchdog", 1, path.c_str()) != 0;
     config.idlePulse = GetPrivateProfileIntW(L"background", L"idle_pulse", 1, path.c_str()) != 0;
     config.idleSeconds = GetPrivateProfileIntW(L"background", L"idle_seconds", 120, path.c_str());
+    GetPrivateProfileStringW(L"security", L"exit_password_sha256", L"", buffer, 1024, path.c_str());
+    if (*buffer) {
+        std::string hex = WideToUtf8(buffer);
+        for (auto& c : hex) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (hex.size() == 64 && hex.find_first_not_of("0123456789abcdef") == std::string::npos) {
+            config.exitPasswordHash = std::move(hex);
+        }
+    } else {
+        GetPrivateProfileStringW(L"security", L"exit_password", L"", buffer, 1024, path.c_str());
+        if (*buffer) {
+            const std::string plain = WideToUtf8(buffer);
+            uint8_t digest[32]{};
+            if (Sha256(reinterpret_cast<const uint8_t*>(plain.data()), plain.size(), digest)) {
+                config.exitPasswordHash = updates::Hex(digest, sizeof digest);
+            }
+            SecureZeroMemory(buffer, sizeof buffer);
+        }
+    }
     if (config.idleSeconds < 1 || config.idleSeconds > 3600) { error = L"空闲保活间隔必须在 1 到 3600 秒之间"; return false; }
     if (config.fps < 1 || config.fps > 240 || config.bitrateMbps < 1 || config.bitrateMbps > 100 ||
         config.maxWidth < 320 || config.maxWidth > 3840 || config.maxHeight < 200 || config.maxHeight > 2160) {

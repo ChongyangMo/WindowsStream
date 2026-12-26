@@ -13,6 +13,8 @@ public:
     // 链路初始化后可能等待控制端连入很久；开始推流时重新计时，等待时间不算编码无进展。
     void Arm() { lastActivity_ = NowMicros(); }
     bool Encode(ID3D11Texture2D* bgra, uint64_t timestamp, bool keyframe, bool& submitted);
+    void SetBitrateMbps(int bitrateMbps);
+    int BitrateMbps() const { return bitrateMbps_; }
     int Fps() const { return fps_; }
     unsigned Pending() const { return pending_; }
     const std::string& Name() const { return name_; }
@@ -32,5 +34,7 @@ private:
     uint64_t firstMicros_ = 0;
     uint64_t lastActivity_ = 0;
     int fps_ = 0;
+    int bitrateMbps_ = 0;
+    bool everReceivedInputCredit_ = false;
     std::string name_;
 };

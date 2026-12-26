@@ -23,9 +23,9 @@ void ProxyServer::StartConfigured(const std::wstring& ini, const std::wstring& b
         proxy::Request request; request.raw = true; request.host = host; request.port = port;
         Forward(peer, requests, request);
     });
-    LogLine("内网代理已启动：本机 127.0.0.1:%u，等待被控端反向连接端口 %u", localPort, tunnelPort);
+    LogLine("内网代理已启动：本机 127.0.0.1:%u，等待被控端加密反向连接端口 %u", localPort, tunnelPort);
 }
-// 被控端通道监听绑定在网线地址上；地址缺失或被移除时持续重试，不需要重启控制端。
+
 void ProxyServer::TunnelLoop(const std::wstring& bind, uint16_t port) {
     std::string lastError;
     while (tasks_.running) {
@@ -46,26 +46,27 @@ void ProxyServer::TunnelLoop(const std::wstring& bind, uint16_t port) {
         if (!tasks_.running) break;
         LogLine("内网代理监听地址已移除，等待网卡恢复");
         lastError = "地址已移除";
-        // 旧地址上的空闲通道已不可用，主动关闭，避免把请求分配给失效连接。
         std::lock_guard lock(mutex_);
-        for (const auto& peer : idle_) shutdown(peer->value, SD_BOTH);
+        for (const auto& channel : idle_) if (channel.Valid()) shutdown(channel.Raw(), SD_BOTH);
         idle_.clear();
     }
 }
+
 void ProxyServer::Stop() {
-    // 先唤醒等待反向连接的请求，再回收各入口任务。
     tasks_.running = false; ready_.notify_all();
     tcpForwards_.Stop();
     vmAccess_.Stop();
     tasks_.running = false; ready_.notify_all(); tasks_.Stop();
     std::lock_guard lock(mutex_); idle_.clear(); authenticated_.clear();
 }
+
 bool ProxyServer::Available() {
     std::lock_guard lock(mutex_);
-    std::erase_if(idle_, [](const auto& peer) { return proxy::Ready(peer->value, false, 0); });
+    std::erase_if(idle_, [](const auto& channel) { return !channel.Valid() || proxy::Ready(channel.Raw(), false, 0); });
     std::erase_if(authenticated_, [](const auto& peer) { return peer.expired(); });
     return tasks_.running && !authenticated_.empty();
 }
+
 void ProxyServer::AcceptLoop(const proxy::Peer& listener, net::AddressWatch* watch) {
     const bool tunnel = watch != nullptr;
     while (tasks_.running) {
@@ -77,33 +78,38 @@ void ProxyServer::AcceptLoop(const proxy::Peer& listener, net::AddressWatch* wat
         if (!peer) continue;
         if (tunnel && !net::PeerAllowed(tunnelBind_, reinterpret_cast<const sockaddr*>(&from), fromLength, peer->value)) continue;
         proxy::Timeout(peer->value, 5000);
-        tasks_.Run([this, peer, tunnel] {
+        if (!tasks_.Run([this, peer, tunnel] {
             if (!tunnel) { Serve(peer, tasks_); return; }
-            if (!proxy::Authenticate(peer->value, token_, true)) { LogLine("内网代理被控端认证失败"); return; }
+            proxy::Channel channel{peer, {}};
+            if (!proxy::Authenticate(channel, token_, true)) { LogLine("内网代理被控端认证失败"); return; }
             std::lock_guard lock(mutex_);
-            std::erase_if(idle_, [](const auto& item) { return proxy::Ready(item->value, false, 0); });
+            std::erase_if(idle_, [](const auto& item) { return !item.Valid() || proxy::Ready(item.Raw(), false, 0); });
             if (idle_.size() >= 64 || !tasks_.running) return;
             const bool first = idle_.empty();
-            idle_.push_back(peer); ready_.notify_one();
             authenticated_.push_back(peer);
-            if (first) LogLine("内网代理被控端通道已就绪");
-        });
+            idle_.push_back(std::move(channel));
+            ready_.notify_one();
+            if (first) LogLine("内网代理被控端加密通道已就绪");
+        })) {
+            LogLine("内网代理并发任务已达上限，拒绝新连接");
+        }
     }
 }
-proxy::Peer ProxyServer::TakeTunnel(const std::atomic<bool>& requesting) {
+
+proxy::Channel ProxyServer::TakeTunnel(const std::atomic<bool>& requesting) {
     std::unique_lock lock(mutex_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (tasks_.running && requesting) {
         while (!idle_.empty()) {
-            auto peer = idle_.front(); idle_.pop_front();
-            // 空闲通道不应发送数据；可读表示断开或协议错误，丢弃后等待重连。
-            if (!proxy::Ready(peer->value, false, 0)) return peer;
+            auto channel = std::move(idle_.front()); idle_.pop_front();
+            if (channel.Valid() && !proxy::Ready(channel.Raw(), false, 0)) return channel;
         }
         if (std::chrono::steady_clock::now() >= deadline) break;
         ready_.wait_until(lock, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
     }
     return {};
 }
+
 void ProxyServer::Serve(const proxy::Peer& local, proxy::Tasks& requests, bool virtualMachine) {
     proxy::Request request;
     if (!proxy::Parse(local->value, request)) return;
@@ -116,24 +122,25 @@ void ProxyServer::Serve(const proxy::Peer& local, proxy::Tasks& requests, bool v
     if (virtualMachine && request.native) { proxy::Reply(local->value, request, 2); return; }
     Forward(local, requests, request);
 }
+
 void ProxyServer::Forward(const proxy::Peer& local, proxy::Tasks& requests, const proxy::Request& request) {
     if (!requests.running) return;
     auto tunnel = TakeTunnel(requests.running);
-    if (!tunnel) { LogLine("内网代理请求失败：被控端通道不可用"); proxy::Reply(local->value, request, 3); return; }
-    if (!requests.Watch(tunnel)) return;
-    proxy::Timeout(tunnel->value, 15000);
+    if (!tunnel.Valid()) { LogLine("内网代理请求失败：被控端通道不可用"); proxy::Reply(local->value, request, 3); return; }
+    if (!requests.Watch(tunnel.peer)) return;
+    proxy::Timeout(tunnel.Raw(), 15000);
     Writer command; command.u8(request.command);
     if (request.command != 4) {
         command.u16(request.port); command.u16(static_cast<uint16_t>(request.host.size()));
         command.append(request.host.data(), request.host.size());
     }
     uint8_t result = 1;
-    if (!proxy::Send(tunnel->value, command.bytes.data(), command.bytes.size()) || !proxy::Read(tunnel->value, &result, 1)) result = 1;
+    if (!proxy::TunnelSend(tunnel, command.bytes.data(), command.bytes.size()) || !proxy::TunnelRead(tunnel, &result, 1)) result = 1;
     if (!proxy::Reply(local->value, request, result) || result) {
         LogLine("内网代理连接失败：%s:%u，状态 %u", request.host.c_str(), request.port, result); return;
     }
-    if (!request.initial.empty() && !proxy::Text(tunnel->value, request.initial)) return;
+    if (!request.initial.empty() && !proxy::TunnelSend(tunnel, request.initial.data(), request.initial.size())) return;
     if (request.command == 4) LogLine("IP 隧道能力检测已转发");
     else LogLine("内网转发通道：%s:%u，类型 %u", request.host.c_str(), request.port, request.command);
-    proxy::Relay(requests, local->value, tunnel->value);
+    proxy::RelayTunnel(requests, local->value, tunnel);
 }

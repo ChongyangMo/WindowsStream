@@ -28,22 +28,26 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\ping\main.cpp" />
+    <ClCompile Include="..\shared\common.cpp" />
+    <ClCompile Include="..\shared\consent_cipher.cpp" />
     <ClCompile Include="..\shared\crypto.cpp" />
-    <ClCompile Include="..\shared\net_health.cpp" />
+    <ClCompile Include="..\shared\net\adapters.cpp" />
+    <ClCompile Include="..\shared\net\endpoint.cpp" />
+    <ClCompile Include="..\shared\net\route.cpp" />
     <ClCompile Include="..\shared\proxy\authentication.cpp" />
     <ClCompile Include="..\shared\proxy\transport.cpp" />
-    <ClCompile Include="..\src\common.cpp" />
     <ClCompile Include="..\src\ping\client.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\shared\common.h" />
+    <ClInclude Include="..\shared\consent_cipher.h" />
     <ClInclude Include="..\shared\crypto.h" />
+    <ClInclude Include="..\shared\net\internal.h" />
     <ClInclude Include="..\shared\net_health.h" />
     <ClInclude Include="..\shared\proxy\transport.h" />
     <ClInclude Include="..\src\common.h" />
     <ClInclude Include="..\src\ping\client.h" />
   </ItemGroup>
-
-
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="WindowsStream.targets" />
 </Project>

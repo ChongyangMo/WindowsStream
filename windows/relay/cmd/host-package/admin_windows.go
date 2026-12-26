@@ -56,12 +56,44 @@ func launchAdministrator(pidText, creationText string) error {
 		if err != nil {
 			return err
 		}
+		if name == "host.ini" {
+			data = sanitizeAdminHostIni(data)
+		}
 		if err := writeAtomic(target, data); err != nil {
 			return err
 		}
 	}
 	return startHost(app, "", "-AdminRelay", "-UpgradeFromPid", pidText, "-UpgradeFromCreation", creationText,
 		"-UpgradeFromFolder", source, "-UpgradeFromOwner", owner)
+}
+
+// 管理员权限交接时过滤普通用户可写目录带来的高危配置段（如 remote_files 白名单与外置路径），防止权限提升滥用。
+func sanitizeAdminHostIni(raw []byte) []byte {
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	var out []string
+	skipSection := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			sec := strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			skipSection = sec == "remote_files"
+			if skipSection {
+				continue
+			}
+		}
+		if skipSection {
+			continue
+		}
+		if eq := strings.IndexByte(trimmed, '='); eq > 0 {
+			key := strings.ToLower(strings.TrimSpace(trimmed[:eq]))
+			if key == "remote_files_ini" || key == "allow_loopback" {
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	return []byte(strings.Join(out, "\r\n"))
 }
 
 func elevationSource(parent windows.Handle, pid uint32, expected uint64) (string, string, error) {

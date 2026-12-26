@@ -129,6 +129,13 @@ public static class WindowsStreamServerIni {
     $fingerprint.protected_configuration = (Get-FileHash -LiteralPath $ini).Hash
     $record = "[package]`r`n" + (($fingerprint.Keys | Sort-Object | ForEach-Object { $_ + '=' + $fingerprint[$_] }) -join "`r`n") + "`r`n"
     [IO.File]::WriteAllText($receipt, $record, [Text.UTF8Encoding]::new($true))
+    # 清理历史 .bak 备份文件，每类仅保留最近 3 份，避免敏感配置文件长期堆积。
+    foreach ($pattern in @('WindowsStreamHost.exe.*.bak', 'host.ini.*.bak')) {
+        Get-ChildItem -LiteralPath $root -Filter $pattern -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -Skip 3 |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     Write-Host '服务器系统服务及会话代理已启动，登录画面仍需通过实际远程连接检查。'
 } catch {
     Write-Host ('服务器服务更新失败：' + $_.Exception.Message)

@@ -1,8 +1,9 @@
 #include "common.h"
-#include "discovery.h"
 #include "keymap.h"
 #include "net.h"
 #include "video.h"
+#include "viewer/settings.h"
+#include "viewer/clipboard.h"
 #include "file_drag/gesture.h"
 #include "file_drag/upload.h"
 #include "remote_files/session.h"
@@ -24,7 +25,6 @@
 #include "../shared/capture_status.h"
 
 #include <imm.h>
-#include <shlobj.h>
 #include <windowsx.h>
 
 #include <deque>
@@ -35,32 +35,21 @@
 
 namespace {
 
-constexpr UINT WM_APP_CURSOR = WM_APP + 1;     // lParam = HCURSOR
-constexpr UINT WM_APP_CLIPBOARD = WM_APP + 2;  // lParam = std::wstring*
-constexpr UINT WM_APP_STATUS = WM_APP + 3;     // wParam = CaptureStatus, lParam = std::wstring*
-constexpr UINT WM_APP_WINKEY = WM_APP + 4;     // wParam = down, lParam = 是否右 Win
-constexpr UINT WM_APP_TOGGLE_OVERLAY = WM_APP + 5;     // 切换无损层显示（Ctrl+Alt+L 或外部诊断）
-constexpr UINT WM_APP_TOGGLE_FULLSCREEN = WM_APP + 6;  // 切换全屏（外部诊断用，等同 Ctrl+Alt+Enter）
+constexpr UINT WM_APP_CURSOR = WM_APP + 1;
+constexpr UINT WM_APP_CLIPBOARD = WM_APP + 2;
+constexpr UINT WM_APP_STATUS = WM_APP + 3;
+constexpr UINT WM_APP_WINKEY = WM_APP + 4;
+constexpr UINT WM_APP_TOGGLE_OVERLAY = WM_APP + 5;
+constexpr UINT WM_APP_TOGGLE_FULLSCREEN = WM_APP + 6;
 constexpr UINT WM_APP_STREAM_SIZE = WM_APP + 7;
 constexpr UINT WM_APP_EXCLUSIVE_MOUSE_STATE = WM_APP + 9;
 constexpr UINT_PTR kTimer = 1;
-constexpr UINT_PTR kViewSizeTimer = 2;  // 窗口大小停止变化后再通知 Windows
-
-struct Settings {
-    std::wstring host = L"listen";  // listen 等待被控端；auto 自动发现；其他值为固定地址
-    std::wstring lastHost;        // 上次自动发现并连上的地址（发现失败时的后备）
-    std::vector<std::wstring> knownHosts;  // 发现过的 Windows 地址，下次直接单播询问
-    std::wstring bindHost = L"0.0.0.0";
-    uint16_t port = 7400;
-    std::string token;
-};
+constexpr UINT_PTR kViewSizeTimer = 2;
 
 HWND g_window = nullptr;
-Settings g_settings;
-std::mutex g_hostMutex;
-std::wstring g_connectedHost;  // 当前连接目标
-
-bool AutoHost() { return g_settings.host.empty() || _wcsicmp(g_settings.host.c_str(), L"auto") == 0; }
+HINSTANCE g_instance = nullptr;
+viewer::Settings g_settings;
+viewer::ClipboardSync g_clipboard;
 VideoPipeline g_video;
 filedrag::Gesture g_fileDrag;
 filedrag::Upload g_fileUpload;
@@ -75,10 +64,7 @@ NetworkAccess g_networkAccess;
 ControllerTray g_controllerTray;
 ControllerProfile g_profile;
 ViewerStartup g_startup;
-std::atomic<uint64_t> g_bytesReceived{0};
 std::atomic<int64_t> g_rttMicros{-1};
-std::atomic<int> g_fps{0};
-ServerInfo g_serverInfo;
 
 std::wstring g_status = L"正在启动…";
 HCURSOR g_remoteCursor = nullptr;
@@ -89,21 +75,13 @@ uint16_t g_lastX = 0, g_lastY = 0;
 bool g_fullscreen = false;
 int g_streamWidth = 0, g_streamHeight = 0;
 WINDOWPLACEMENT g_placement{sizeof(WINDOWPLACEMENT)};
-DWORD g_ownClipboardSequence = 0;
-std::string g_lastClipboard;
-uint64_t g_lastStatsMicros = 0;
 bool g_statsTick = false;
 std::atomic<int> g_sentViewWidth{0};
 std::atomic<int> g_sentViewHeight{0};
-// 协议保留显示器模式通知；首版被控端不据此修改物理屏幕或创建虚拟屏。
 std::atomic<uint64_t> g_sentMonitor{0};
-// 保留原控制端的码率状态接收字段，首版 Windows 被控端尚未发送。
-std::atomic<bool> g_wireless{false};
-std::atomic<int> g_rateKbps{0};
-std::atomic<int> g_rateFps{0};
-std::atomic<int> g_queueMs{0};
 
-// 客户区物理像素尺寸；被控端首版按实际主屏和配置上限输出。
+std::wstring ConfigPath() { return viewer::ResolveConfigPath(g_startup.config); }
+
 void ClientSize(int& width, int& height) {
     RECT client{};
     GetClientRect(g_window, &client);
@@ -111,7 +89,6 @@ void ClientSize(int& width, int& height) {
     height = std::max<LONG>(client.bottom - client.top, 1);
 }
 
-// 窗口所在显示器的当前模式，取不到时各项为 0。
 void MonitorMode(int& width, int& height, int& refresh) {
     width = height = refresh = 0;
     MONITORINFOEXW monitor{};
@@ -156,104 +133,35 @@ void PostStatus(const std::wstring& text, CaptureStatus capture = CaptureStatus:
     }
 }
 
-// ---------------- 配置 ----------------
-
-std::wstring ConfigPath() {
-    if (!g_startup.config.empty()) return g_startup.config;
-    if (std::wstring portable = PortableDir(); !portable.empty()) {
-        return portable + L"\\client.ini";
-    }
-    PWSTR base = nullptr;
-    std::wstring path;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &base))) {
-        path = std::wstring(base) + L"\\WindowsStream";
-        CreateDirectoryW(path.c_str(), nullptr);
-        path += L"\\client.ini";
-    }
-    CoTaskMemFree(base);
-    return path;
-}
-
-void LoadSettings() {
-    std::wstring path = ConfigPath();
-    wchar_t buffer[512];
-    GetPrivateProfileStringW(L"connection", L"host", g_settings.host.c_str(), buffer, 512, path.c_str());
-    g_settings.host = buffer;
-    GetPrivateProfileStringW(L"connection", L"bind_host", g_settings.bindHost.c_str(), buffer, 512, path.c_str());
-    g_settings.bindHost = buffer;
-    g_settings.port = static_cast<uint16_t>(GetPrivateProfileIntW(L"connection", L"port", g_settings.port, path.c_str()));
-    GetPrivateProfileStringW(L"connection", L"last_host", L"", buffer, 512, path.c_str());
-    g_settings.lastHost = buffer;
-    GetPrivateProfileStringW(L"connection", L"known_hosts", L"", buffer, 512, path.c_str());
-    for (std::wstring list = buffer; !list.empty();) {
-        size_t comma = list.find(L',');
-        std::wstring item = list.substr(0, comma);
-        if (!item.empty()) g_settings.knownHosts.push_back(item);
-        list = comma == std::wstring::npos ? L"" : list.substr(comma + 1);
-    }
-    // 配置文件可能正被改写（例如记录上次连接的地址），读不到 token 时稍等重试。
-    for (int attempt = 0; attempt < 10; ++attempt) {
-        GetPrivateProfileStringW(L"connection", L"token", L"", buffer, 512, path.c_str());
-        g_settings.token = WideToUtf8(buffer);
-        if (!g_settings.token.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) break;
-        Sleep(100);
-    }
-}
-
-void SaveLastHost(const std::wstring& host) {
-    if (host == g_settings.lastHost) return;
-    g_settings.lastHost = host;
-    WritePrivateProfileStringW(L"connection", L"last_host", host.c_str(), ConfigPath().c_str());
-}
-
-struct Candidate {
-    std::wstring host;
-    uint16_t port;
-};
-
-void RememberHosts(const std::vector<DiscoveredHost>& found) {
-    bool changed = false;
-    for (const auto& mac : found) {
-        if (std::find(g_settings.knownHosts.begin(), g_settings.knownHosts.end(), mac.address) == g_settings.knownHosts.end()) {
-            g_settings.knownHosts.insert(g_settings.knownHosts.begin(), mac.address);
-            changed = true;
+// 仅在窗口获得焦点时按需挂载低级键盘钩子，避免多标签页叠加全局 WH_KEYBOARD_LL 拖慢宿主机输入。
+LRESULT CALLBACK KeyboardHook(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION) {
+        auto* info = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+        if ((info->vkCode == VK_LWIN || info->vkCode == VK_RWIN) && ViewerHasFocus(g_window) && Connected()) {
+            bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+            PostMessageW(g_window, WM_APP_WINKEY, down, info->vkCode == VK_RWIN);
+            return 1;
         }
     }
-    if (!changed) return;
-    if (g_settings.knownHosts.size() > 8) g_settings.knownHosts.resize(8);
-    std::wstring list;
-    for (const auto& host : g_settings.knownHosts) list += (list.empty() ? L"" : L",") + host;
-    WritePrivateProfileStringW(L"connection", L"known_hosts", list.c_str(), ConfigPath().c_str());
+    return CallNextHookEx(g_keyboardHook, code, wParam, lParam);
 }
 
-// 要尝试连接的地址：固定地址直接用；auto 时局域网发现（有线优先），找不到再试上次成功的地址。
-std::vector<Candidate> ConnectionCandidates() {
-    if (!AutoHost()) return {{g_settings.host, g_settings.port}};
-    PostStatus(L"正在局域网中查找 Windows…");
-    std::vector<std::wstring> known = g_settings.knownHosts;
-    if (!g_settings.lastHost.empty() && std::find(known.begin(), known.end(), g_settings.lastHost) == known.end()) {
-        known.push_back(g_settings.lastHost);
+void SetKeyboardHookActive(bool active) {
+    if (active) {
+        if (!g_keyboardHook && g_instance) {
+            g_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, g_instance, 0);
+        }
+    } else if (g_keyboardHook) {
+        UnhookWindowsHookEx(g_keyboardHook);
+        g_keyboardHook = nullptr;
     }
-    auto found = DiscoverHosts(g_settings.token, known, 700);
-    RememberHosts(found);
-    std::vector<Candidate> candidates;
-    for (const auto& mac : found) {
-        LogLine("发现 %s：%s:%u（%s，%d ms）", WideToUtf8(mac.name).c_str(), WideToUtf8(mac.address).c_str(), mac.port,
-                mac.wireless ? "无线" : "有线", mac.replyMs);
-        candidates.push_back({mac.address, mac.port});
-    }
-    if (!g_settings.lastHost.empty() &&
-        std::none_of(candidates.begin(), candidates.end(), [](const Candidate& c) { return c.host == g_settings.lastHost; })) {
-        candidates.push_back({g_settings.lastHost, g_settings.port});
-    }
-    return candidates;
 }
 
 // ---------------- 网络线程 ----------------
 
 void HandlePong(const std::vector<uint8_t>& payload) {
     if (payload.size() < 16) return;
-    auto& samples = g_clockSamples;  // 每次连接独立估算，避免沿用上一台电脑的时钟。
+    auto& samples = g_clockSamples;
     uint64_t sent = ReadU64(payload.data());
     uint64_t server = ReadU64(payload.data() + 8);
     uint64_t received = NowMicros();
@@ -261,7 +169,7 @@ void HandlePong(const std::vector<uint8_t>& payload) {
     int64_t offset = static_cast<int64_t>(server) - static_cast<int64_t>((sent + received) / 2);
     samples.emplace_back(rtt, offset);
     if (samples.size() > 16) samples.pop_front();
-    auto best = *std::min_element(samples.begin(), samples.end());  // 往返最短的一次时钟差最准
+    auto best = *std::min_element(samples.begin(), samples.end());
     g_video.clockOffsetMicros = best.second;
     g_video.clockOffsetValid = true;
     g_rttMicros = rtt;
@@ -270,8 +178,9 @@ void HandlePong(const std::vector<uint8_t>& payload) {
 
 void NetworkLoop() {
     auto& trace = ControllerTrace();
+    const std::wstring configPath = ConfigPath();
     while (g_running) {
-        auto candidates = ConnectionCandidates();
+        auto candidates = viewer::BuildCandidates(configPath, g_settings, [](const std::wstring& s) { PostStatus(s); });
         if (candidates.empty()) {
             PostStatus(L"未找到被控端");
             for (int i = 0; i < 15 && g_running; ++i) Sleep(100);
@@ -287,7 +196,7 @@ void NetworkLoop() {
         display.viewHeight = static_cast<uint16_t>(viewH);
         int monitorW = 0, monitorH = 0, refresh = 0;
         MonitorMode(monitorW, monitorH, refresh);
-        static uint64_t loggedMonitor = 0;  // 等待重连时每秒循环，显示器不变就不重复记录
+        static uint64_t loggedMonitor = 0;
         if (MonitorKey(monitorW, monitorH, refresh) != loggedMonitor) {
             loggedMonitor = MonitorKey(monitorW, monitorH, refresh);
             LogLine("控制端显示器：%dx%d，%d Hz", monitorW, monitorH, refresh);
@@ -296,7 +205,7 @@ void NetworkLoop() {
         display.monitorHeight = static_cast<uint16_t>(monitorH);
         display.refresh = static_cast<uint16_t>(refresh);
         std::wstring host;
-        static std::wstring lastError;  // 同一原因持续失败时只记录一次，恢复后重新记录
+        static std::wstring lastError;
         for (const auto& candidate : candidates) {
             PostStatus(_wcsicmp(candidate.host.c_str(), L"listen") == 0 ? L"等待被控端连接" : L"正在连接");
             auto attempt = std::make_shared<Connection>();
@@ -319,12 +228,9 @@ void NetworkLoop() {
             for (int i = 0; i < 10 && g_running; ++i) Sleep(100);
             continue;
         }
-        if (AutoHost()) SaveLastHost(host);
-        {
-            std::lock_guard lock(g_hostMutex);
-            g_connectedHost = host;
-        }
-        LogLine("已连接 %s，%dx%d @ %d fps", WideToUtf8(host).c_str(), info.width, info.height, info.fps);
+        if (g_settings.AutoHost()) viewer::SaveLastHost(configPath, g_settings, host);
+        LogLine("已连接 %s，%dx%d @ %d fps（%s）", WideToUtf8(host).c_str(), info.width, info.height, info.fps,
+                connection->Wireless() ? "无线" : "有线");
         ++trace.session;
         trace.lastPacket = trace.lastVideo = trace.lastPong = trace.lastTelemetry = 0;
         trace.rttMicros = -1;
@@ -333,10 +239,6 @@ void NetworkLoop() {
         g_video.TakeStats();
         g_diagnostics.Begin(info.width, info.height, info.fps);
         PostMessageW(g_window, WM_APP_STREAM_SIZE, info.width, info.height);
-        g_serverInfo = info;
-        g_wireless = connection->Wireless();
-        g_rateKbps = 0;
-        LogLine("连接方式：%s", g_wireless ? "无线" : "有线");
         g_sentViewWidth = viewW;
         g_sentViewHeight = viewH;
         g_sentMonitor = MonitorKey(monitorW, monitorH, refresh);
@@ -362,7 +264,6 @@ void NetworkLoop() {
             }
             const TraceActivity dispatching(trace.networkWork, 3);
             trace.Receive(type);
-            g_bytesReceived += payload.size() + 5;
             g_diagnostics.Received(payload.size() + 5, type == MsgVideo);
             switch (type) {
                 case MsgVideo:
@@ -374,7 +275,7 @@ void NetworkLoop() {
                         frame.keyframe = (flags & 1) != 0;
                         frame.refine = (flags & 2) != 0;
                         size_t offset = 9;
-                        if (flags & 4) {  // 变化图块：u32 序号, u16 图块大小, u16 列数, u16 行数, 位图
+                        if (flags & 4) {
                             if (payload.size() < offset + 10) break;
                             frame.hasDirty = true;
                             frame.dirtySerial = ReadU32(payload.data() + offset);
@@ -409,12 +310,7 @@ void NetworkLoop() {
                 case MsgPong:
                     HandlePong(payload);
                     break;
-                case MsgStats:  // u32 码率 kbps, u16 帧率上限, u16 排队 ms, u32 链路 kbps
-                    if (payload.size() >= 8) {
-                        g_rateKbps = static_cast<int>(ReadU32(payload.data()));
-                        g_rateFps = ReadU16(payload.data() + 4);
-                        g_queueMs = ReadU16(payload.data() + 6);
-                    }
+                case MsgStats:
                     break;
                 case MsgHostInfo:
                     if (payload.size() <= 4096) {
@@ -472,7 +368,7 @@ void NetworkLoop() {
     }
 }
 
-// ---------------- 输入 ----------------
+// ---------------- 输入与窗口 ----------------
 
 bool MapPoint(int x, int y, uint16_t& nx, uint16_t& ny) {
     int frameW = g_video.FrameWidth(), frameH = g_video.FrameHeight();
@@ -489,13 +385,9 @@ bool MapPoint(int x, int y, uint16_t& nx, uint16_t& ny) {
 
 void SendKey(int remoteKey, bool down) {
     const auto connection = CurrentConnection();
-    // 桌面重连时，旧画面的按键不能被转发到另一种连接。
     if (!connection || connection->ConsentProtected() != g_video.ProtectedInput()) return;
-    if (down) {
-        g_pressedRemoteKeys.insert(remoteKey);
-    } else {
-        g_pressedRemoteKeys.erase(remoteKey);
-    }
+    if (down) g_pressedRemoteKeys.insert(remoteKey);
+    else g_pressedRemoteKeys.erase(remoteKey);
     Writer w;
     w.u16(static_cast<uint16_t>(remoteKey));
     w.u8(down ? 1 : 0);
@@ -531,7 +423,6 @@ void SendScroll(int dx, int dy) {
     SendToHost(MsgScroll, w);
 }
 
-// 失去焦点或切换时松开 Windows 上所有按键和鼠标键，避免卡键。
 void ReleaseAllRemote() {
     g_fileDrag.Cancel();
     if (!g_pressedRemoteKeys.empty() || g_buttonsDown != 0) {
@@ -544,85 +435,17 @@ void ReleaseAllRemote() {
     }
 }
 
-// 窗口在前台且已连接时截获 Win 键，避免弹出开始菜单，转发给 Windows。
-LRESULT CALLBACK KeyboardHook(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION) {
-        auto* info = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
-        if ((info->vkCode == VK_LWIN || info->vkCode == VK_RWIN) && ViewerHasFocus(g_window) && Connected()) {
-            bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
-            PostMessageW(g_window, WM_APP_WINKEY, down, info->vkCode == VK_RWIN);
-            return 1;
-        }
-    }
-    return CallNextHookEx(g_keyboardHook, code, wParam, lParam);
-}
-
-// ---------------- 剪贴板 ----------------
-
-std::wstring ReadClipboardText() {
-    std::wstring text;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        if (OpenClipboard(g_window)) {
-            if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-                if (auto* p = static_cast<const wchar_t*>(GlobalLock(data))) {
-                    text = p;
-                    GlobalUnlock(data);
-                }
-            }
-            CloseClipboard();
-            break;
-        }
-        Sleep(10);
-    }
-    return text;
-}
-
-std::wstring ReplaceAll(std::wstring text, const std::wstring& from, const std::wstring& to) {
-    for (size_t pos = 0; (pos = text.find(from, pos)) != std::wstring::npos; pos += to.size()) {
-        text.replace(pos, from.size(), to);
-    }
-    return text;
-}
-
-void OnLocalClipboardChanged() {
-    if (!ViewerHasFocus(g_window)) return;
-    if (!g_profile.clipboard) return;
+void SyncLocalClipboard() {
     const auto connection = CurrentConnection();
-    if (!connection || connection->ConsentProtected() || g_video.ProtectedInput() ||
-        GetClipboardSequenceNumber() == g_ownClipboardSequence) return;
-    std::string utf8 = WideToUtf8(ReplaceAll(ReadClipboardText(), L"\r\n", L"\n"));
-    if (utf8.empty() || utf8 == g_lastClipboard || utf8.size() > 4 * 1024 * 1024) return;
-    g_lastClipboard = utf8;
-    Writer w;
-    w.append(utf8.data(), utf8.size());
-    SendToHost(MsgClipboard, w, connection);
+    if (!connection) return;
+    g_clipboard.OnLocalChanged(g_window, g_profile.clipboard,
+        connection->ConsentProtected() || g_video.ProtectedInput(),
+        [&](const std::string& utf8) {
+            Writer w;
+            w.append(utf8.data(), utf8.size());
+            SendToHost(MsgClipboard, w, connection);
+        });
 }
-
-void ApplyRemoteClipboard(const std::wstring& text) {
-    if (!ViewerHasFocus(g_window)) return;
-    if (!g_profile.clipboard) return;
-    std::string utf8 = WideToUtf8(text);
-    if (utf8 == g_lastClipboard) return;
-    g_lastClipboard = utf8;
-    std::wstring windowsText = ReplaceAll(ReplaceAll(text, L"\r\n", L"\n"), L"\n", L"\r\n");
-    size_t bytes = (windowsText.size() + 1) * sizeof(wchar_t);
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!memory) return;
-    void* destination = GlobalLock(memory);
-    if (!destination) { GlobalFree(memory); return; }
-    memcpy(destination, windowsText.c_str(), bytes);
-    GlobalUnlock(memory);
-    if (OpenClipboard(g_window)) {
-        EmptyClipboard();
-        if (!SetClipboardData(CF_UNICODETEXT, memory)) GlobalFree(memory);
-        CloseClipboard();
-        g_ownClipboardSequence = GetClipboardSequenceNumber();
-    } else {
-        GlobalFree(memory);
-    }
-}
-
-// ---------------- 窗口 ----------------
 
 void ToggleFullscreen() {
     ReleaseAllRemote();
@@ -676,8 +499,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             g_video.RequestResize();
             SetTimer(hwnd, kViewSizeTimer, 250, nullptr);
             return 0;
-        case WM_MOVE:            // 可能拖到了另一块显示器
-        case WM_DISPLAYCHANGE:   // 分辨率、刷新率或显示器变了
+        case WM_MOVE:
+        case WM_DISPLAYCHANGE:
             SetTimer(hwnd, kViewSizeTimer, 250, nullptr);
             break;
         case WM_PAINT:
@@ -755,7 +578,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if (down && vk == VK_F4 && alt) {
-                ReleaseAllRemote();  // Alt+F4 留给 Windows 关闭窗口
+                ReleaseAllRemote();
                 break;
             }
             if (!Connected()) break;
@@ -791,9 +614,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_SETFOCUS:
             trace.Event("窗口获得焦点");
+            SetKeyboardHookActive(true);
             break;
         case WM_KILLFOCUS:
             trace.Event("窗口失去焦点（按住的鼠标键掩码）", g_buttonsDown);
+            SetKeyboardHookActive(false);
             ReleaseAllRemote();
             return 0;
         case WM_CAPTURECHANGED:
@@ -811,11 +636,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_CLIPBOARDUPDATE:
-            OnLocalClipboardChanged();
+            SyncLocalClipboard();
             return 0;
         case WM_APP_CLIPBOARD: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
-            ApplyRemoteClipboard(*text);
+            g_clipboard.ApplyRemote(g_window, g_profile.clipboard, *text);
             return 0;
         }
         case WM_APP_CURSOR: {
@@ -841,7 +666,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case kViewerFocus:
             SetFocus(hwnd);
-            OnLocalClipboardChanged();
+            SetKeyboardHookActive(true);
+            SyncLocalClipboard();
             return 0;
         case kViewerSecureAttention:
             if (GetPrivateProfileIntW(L"permissions", L"secure_attention", 0, ConfigPath().c_str()))
@@ -908,6 +734,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_DESTROY:
+            SetKeyboardHookActive(false);
             g_fileUpload.Revoke();
             RemovePropW(hwnd, kExclusiveMouseStateProperty);
             g_networkAccess.Stop();
@@ -922,6 +749,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    g_instance = instance;
     const int remoteFilesResult = remotefiles::DispatchCommand();
     if (remoteFilesResult >= 0) return remoteFilesResult;
     const int setupResult = network_setup::Dispatch();
@@ -930,7 +758,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (guardResult >= 0) return guardResult;
     const int workspaceResult = RunControllerWorkspace(instance, show, g_startup);
     if (workspaceResult >= 0) return workspaceResult;
-    // 同一连接配置仍保持单实例，独立配置可以打开不同服务器窗口。
+
     g_profile = LoadControllerProfile(ConfigPath(), !g_startup.primary);
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, g_profile.mutex.c_str());
     if (singleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -941,7 +769,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             CloseHandle(singleInstance);
             return 0;
         }
-        // 工作区刚退出时，旧观看进程可能还在清理连接和释放单实例锁。
         const auto status = WaitForSingleObject(singleInstance, 4000);
         if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) {
             LogLine("原观看进程还未退出，无法重新打开连接");
@@ -953,7 +780,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     const HRESULT ole = OleInitialize(nullptr);
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    LoadSettings();
+    viewer::LoadSettings(ConfigPath(), g_settings);
     ViewerRelay relay;
     std::wstring relayError;
     if (!relay.Start(ConfigPath(), g_settings.port, relayError)) {
@@ -969,7 +796,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     LogLine("WindowsStream 客户端启动，目标 %s:%u", WideToUtf8(g_settings.host).c_str(), g_settings.port);
     LocateResponder locateResponder;
-    if (g_startup.primary && _wcsicmp(g_settings.host.c_str(), L"listen") == 0) locateResponder.Start(g_settings.bindHost, g_settings.port, g_settings.token);
+    if (g_startup.primary && _wcsicmp(g_settings.host.c_str(), L"listen") == 0) {
+        locateResponder.Start(g_settings.bindHost, g_settings.port, g_settings.token);
+    }
 
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = WindowProc;
@@ -979,7 +808,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = g_profile.windowClass.c_str();
     RegisterClassExW(&wc);
 
-    // 初始客户区上限为 1920×1080，超出本机工作区时按比例缩小。
     POINT origin{0, 0};
     HMONITOR monitor = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO monitorInfo{sizeof monitorInfo};
@@ -1007,10 +835,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (!g_window) return 1;
     ControllerTrace().Start(g_window);
     if (g_startup.primary) g_networkAccess.Start(g_window, ConfigPath(), proxyServer);
-    ImmAssociateContextEx(g_window, nullptr, 0);  // 关闭输入法，按键原样发给 Windows
+    ImmAssociateContextEx(g_window, nullptr, 0);
 
     if (!g_video.Initialize(g_window)) {
-        MessageBoxW(g_window, L"无法初始化硬件解码或 D3D11，请查看 client.log", L"WindowsStream", MB_ICONERROR);
+        MessageBoxW(g_window, L"无法初始化视频解码或 D3D11，请查看 client.log", L"WindowsStream", MB_ICONERROR);
         return 1;
     }
     g_video.onDecodeError = [] {
@@ -1025,7 +853,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (g_startup.primary) g_controllerTray.Start(g_window);
     if (SUCCEEDED(ole)) g_fileUpload.Register(g_window);
     AddClipboardFormatListener(g_window);
-    g_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, instance, 0);
     SetTimer(g_window, kTimer, 500, nullptr);
     if (!hosted && !g_startup.primary) ShowWindow(g_window, show == SW_HIDE ? SW_SHOWNORMAL : show);
 
@@ -1038,7 +865,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         g_networkThread = std::thread(NetworkLoop);
     }
 
-    // 线程计时器在观看窗口被父工作区销毁后仍可触发。
     const auto workspaceMonitor = SetTimer(nullptr, 0, 250, nullptr);
     unsigned missingWindowChecks = 0;
     MSG msg;
@@ -1056,6 +882,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     if (workspaceMonitor) KillTimer(nullptr, workspaceMonitor);
 
+    SetKeyboardHookActive(false);
     g_running = false;
     g_networkAccess.Stop();
     if (auto connection = CurrentConnection()) connection->Shutdown();
@@ -1067,7 +894,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     g_video.Shutdown();
     updateServer.Stop();
     proxyServer.Stop();
-    if (g_keyboardHook) UnhookWindowsHookEx(g_keyboardHook);
     WSACleanup();
     if (SUCCEEDED(ole)) OleUninitialize();
     if (singleInstance) CloseHandle(singleInstance);

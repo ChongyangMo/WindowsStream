@@ -28,9 +28,10 @@ struct HostConfig {
     bool relayAutoStart = false;
     std::wstring autoStartIni;
     bool keepAwake = true, watchdog = true;
-    bool disableManualLock = true;
+    bool disableManualLock = false;
     bool idlePulse = true;
     unsigned idleSeconds = 120;
+    std::string exitPasswordHash;
 };
 
 bool LoadHostConfig(HostConfig& config, std::wstring& error);

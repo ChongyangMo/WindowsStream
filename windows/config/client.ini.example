@@ -17,8 +17,8 @@ system_proxy=1
 allow_virtual_machines=1
 
 [intranet]
-networks=10.18.0.0/16,10.24.7.0/24
-domains=*.luxvisions-inno.com
+networks=10.18.0.0/16
+domains=*.example.internal
 ip_tunnel=0
 tun_address=172.31.255.1/30
 tun_mtu=1280
@@ -26,5 +26,5 @@ tun_mtu=1280
 [tcp-forward:postgres]
 enabled=0
 listen_port=15432
-target_host=10.18.32.67
+target_host=10.18.0.10
 target_port=5432

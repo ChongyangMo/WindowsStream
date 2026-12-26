@@ -135,7 +135,7 @@ void Upload::ShowProgress() {
         std::lock_guard lock(mutex_);
         progress = std::exchange(pendingProgress_, nullptr);
     }
-    if (progress) ShowUploadProgress(viewer_, *progress);
+    if (progress) ShowUploadProgress(viewer_, std::move(progress));
 }
 
 void Upload::Run() {
@@ -148,13 +148,18 @@ void Upload::Run() {
         lock.unlock();
         const bool complete = Transfer(work);
         lock.lock();
+        const bool cancelled = work.progress && work.progress->cancelRequested.load(std::memory_order_relaxed);
         if (complete) LogLine("已发送 %zu 个拖拽文件到被控端下载文件夹", work.paths.size());
+        else if (cancelled) LogLine("已取消发送拖拽文件");
         else if (reply_ && reply_->status == UploadStatus::Failed) {
             LogLine("发送拖拽文件失败，被控端已保存 %u 个文件，错误码 %lu", reply_->completed, reply_->error);
         } else LogLine("发送拖拽文件失败或传输中断");
-        if (work.progress) work.progress->result = complete ? UploadProgress::Result::Complete : UploadProgress::Result::Failed;
+        if (work.progress) {
+            work.progress->result = complete ? UploadProgress::Result::Complete
+                : cancelled ? UploadProgress::Result::Cancelled : UploadProgress::Result::Failed;
+        }
         active_ = 0;
-        SetStatus(complete ? L"文件已发送" : L"文件发送失败", 5000);
+        SetStatus(complete ? L"文件已发送" : cancelled ? L"已取消发送" : L"文件发送失败", 5000);
     }
 }
 
@@ -212,9 +217,14 @@ bool Upload::SendBlocks(const Work& work, const std::vector<Source>& files) {
                 LogLine("读取本地拖拽文件失败");
                 return false;
             }
+            const auto sendStart = NowMicros();
             if (!Send(work, MsgFileUploadData, block)) return false;
+            const auto sendElapsed = NowMicros() - sendStart;
             offset += length;
             if (work.progress) work.progress->sent.store(precedingBytes + static_cast<double>(offset), std::memory_order_relaxed);
+            // 主动让出片刻发送锁与缓冲，防止大文件上传长时间阻塞实时键鼠控制与心跳。
+            if (sendElapsed > 2000) Sleep(static_cast<DWORD>(std::min<uint64_t>(sendElapsed / 1000, 15)));
+            else Sleep(1);
         } while (offset < source.file.size);
         precedingBytes += static_cast<double>(source.file.size);
     }
@@ -222,22 +232,26 @@ bool Upload::SendBlocks(const Work& work, const std::vector<Source>& files) {
 }
 
 bool Upload::Active(const Work& work) {
+    if (work.progress && work.progress->cancelRequested.load(std::memory_order_relaxed)) return false;
     std::lock_guard lock(mutex_);
     return running_ && connection_ == work.connection && !reply_;
 }
 
 bool Upload::Wait(const Work& work, bool forAcceptance) {
     std::unique_lock lock(mutex_);
-    changed_.wait_for(lock, std::chrono::seconds(15), [&] {
-        return !running_ || connection_ != work.connection || reply_ || (forAcceptance && accepted_);
+    const auto timeout = forAcceptance ? std::chrono::seconds(15) : std::chrono::seconds(60);
+    changed_.wait_for(lock, timeout, [&] {
+        return !running_ || connection_ != work.connection || reply_ ||
+               (work.progress && work.progress->cancelRequested.load(std::memory_order_relaxed)) ||
+               (forAcceptance && accepted_);
     });
+    if (work.progress && work.progress->cancelRequested.load(std::memory_order_relaxed)) return false;
     if (forAcceptance) return running_ && connection_ == work.connection && accepted_ && !reply_;
     return reply_.has_value();
 }
 
 bool Upload::Send(const Work& work, uint8_t type, const Writer& payload) {
-    if (work.connection->Send(type, payload.bytes.data(), payload.bytes.size())) return true;
-    work.connection->Shutdown();
-    return false;
+    // 上传发送失败仅中止本次传输，不再主动关闭整条远程桌面连接。
+    return work.connection->Send(type, payload.bytes.data(), payload.bytes.size());
 }
 }

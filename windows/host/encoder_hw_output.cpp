@@ -1,9 +1,15 @@
 #include "encoder_hw.h"
+#include <codecapi.h>
 #include <mferror.h>
 
 namespace {
 bool AnnexB(const uint8_t* data, size_t size) {
     return size >= 4 && data[0] == 0 && data[1] == 0 && (data[2] == 1 || (data[2] == 0 && data[3] == 1));
+}
+bool StartsWithSps(const uint8_t* data, size_t size) {
+    if (size < 5 || data[0] != 0 || data[1] != 0) return false;
+    size_t offset = data[2] == 1 ? 3 : (data[2] == 0 && data[3] == 1 ? 4 : 0);
+    return offset && offset < size && (data[offset] & 31) == 7;
 }
 bool AppendLengthPrefixed(const uint8_t* data, size_t size, unsigned prefix, std::vector<uint8_t>& output) {
     if (!prefix || prefix > 4) return false;
@@ -76,13 +82,17 @@ bool HardwareEncoder::ReadOutput(const VideoEncoder::Sink& sink) {
             if (FAILED(encoder_->GetOutputAvailableType(0, index, &type))) break;
             GUID subtype{};
             type->GetGUID(MF_MT_SUBTYPE, &subtype);
-            if (subtype == MFVideoFormat_H264 && SUCCEEDED(encoder_->SetOutputType(0, type.Get(), 0))) {
-                sequence_.clear(); LoadSequence();
-                LogLine("硬件编码器输出格式已重新协商");
-                // 异步 MFT 一次 HaveOutput 事件只允许一次 ProcessOutput。
-                // 格式变化消费了当前事件，继续等待下一次事件，避免 Intel 返回 E_UNEXPECTED。
-                lastActivity_ = NowMicros();
-                return true;
+            if (subtype == MFVideoFormat_H264) {
+                // 格式重协商时保留原码率与 BT.709 色彩参数，避免画质与色域退化。
+                if (bitrateMbps_ > 0) type->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(bitrateMbps_ * 1000000));
+                type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+                type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+                if (SUCCEEDED(encoder_->SetOutputType(0, type.Get(), 0))) {
+                    sequence_.clear(); LoadSequence();
+                    LogLine("硬件编码器输出格式已重新协商");
+                    lastActivity_ = NowMicros();
+                    return true;
+                }
             }
         }
     }
@@ -103,12 +113,19 @@ bool HardwareEncoder::ReadOutput(const VideoEncoder::Sink& sink) {
     BYTE* data = nullptr;
     DWORD size = 0;
     if (FAILED(buffer->Lock(&data, nullptr, &size))) return false;
-    std::vector<uint8_t> bytes;
-    if (keyframe) bytes = sequence_;
+    std::vector<uint8_t> body;
     bool valid = size > 0;
-    if (valid && AnnexB(data, size)) bytes.insert(bytes.end(), data, data + size);
-    else if (valid) valid = AppendLengthPrefixed(data, size, nalLength_ ? nalLength_ : 4, bytes);
+    if (valid && AnnexB(data, size)) body.assign(data, data + size);
+    else if (valid) valid = AppendLengthPrefixed(data, size, nalLength_ ? nalLength_ : 4, body);
     buffer->Unlock();
     if (!valid) { LogLine("硬件编码数据格式无法转换为 H.264 Annex-B"); return false; }
+    std::vector<uint8_t> bytes;
+    if (keyframe && !sequence_.empty() && !StartsWithSps(body.data(), body.size())) {
+        bytes.reserve(sequence_.size() + body.size());
+        bytes.insert(bytes.end(), sequence_.begin(), sequence_.end());
+        bytes.insert(bytes.end(), body.begin(), body.end());
+    } else {
+        bytes = std::move(body);
+    }
     return sink(bytes.data(), bytes.size(), firstMicros_ + static_cast<uint64_t>(timestamp) / 10, keyframe != FALSE);
 }

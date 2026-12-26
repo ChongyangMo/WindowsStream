@@ -8,6 +8,7 @@ HardwareEncoder::~HardwareEncoder() { ResetTransform(); }
 bool HardwareEncoder::Initialize(ID3D11Device* device, int sourceWidth, int sourceHeight,
                                   int width, int height, int targetFps, int bitrateMbps) {
     if (!Select(device, width, height, targetFps, bitrateMbps)) return false;
+    bitrateMbps_ = bitrateMbps;
     converter_ = std::make_unique<GpuConverter>();
     if (!converter_->Initialize(device, manager_.Get(), inputType_.Get(), sourceWidth, sourceHeight, width, height, fps_)) {
         LogLine("GPU 色彩转换初始化失败");
@@ -25,9 +26,30 @@ bool HardwareEncoder::Initialize(ID3D11Device* device, int sourceWidth, int sour
     return true;
 }
 
+void HardwareEncoder::SetBitrateMbps(int bitrateMbps) {
+    bitrateMbps = std::clamp(bitrateMbps, 2, 100);
+    if (!encoder_ || bitrateMbps == bitrateMbps_) return;
+    ComPtr<ICodecAPI> codec;
+    if (FAILED(encoder_.As(&codec))) return;
+    VARIANT value{};
+    value.vt = VT_UI4;
+    value.ulVal = static_cast<ULONG>(bitrateMbps * 1000000);
+    if (SUCCEEDED(codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value))) {
+        bitrateMbps_ = bitrateMbps;
+        LogLine("硬件编码码率已动态调整为 %d Mbps", bitrateMbps_);
+    }
+}
+
 bool HardwareEncoder::Pump(const VideoEncoder::Sink& sink) {
-    if ((pending_ || !firstMicros_ || !inputCredits_) && NowMicros() - lastActivity_ > 3000000) {
-        LogLine("硬件编码超过三秒没有进展，退出当前链路并触发兼容回退");
+    const auto now = NowMicros();
+    // 仅在确实提交了待编码帧（pending_ > 0）超过 3 秒无输出，或启动后 10 秒内从未收到编码器就绪事件时判超时；
+    // 锁屏/息屏/静止画面未提交新帧时，不再误判编码卡死而触发永久降级。
+    if (pending_ > 0 && now - lastActivity_ > 3000000) {
+        LogLine("硬件编码已提交帧但超过三秒没有输出，退出当前链路并触发兼容回退");
+        return false;
+    }
+    if (!everReceivedInputCredit_ && now - lastActivity_ > 10000000) {
+        LogLine("硬件编码器启动超过十秒未发出输入就绪事件，退出当前链路并触发兼容回退");
         return false;
     }
     // 所有 MFT 调用在采集线程串行执行，按异步事件额度提交，不盲目轮询 ProcessInput。
@@ -41,7 +63,11 @@ bool HardwareEncoder::Pump(const VideoEncoder::Sink& sink) {
         event->GetType(&type);
         event->GetStatus(&status);
         if (FAILED(status)) { LogLine("硬件编码设备报告失败：0x%08X", static_cast<unsigned>(status)); return false; }
-        if (type == METransformNeedInput) ++inputCredits_;
+        if (type == METransformNeedInput) {
+            ++inputCredits_;
+            everReceivedInputCredit_ = true;
+            lastActivity_ = NowMicros();
+        }
         else if (type == METransformHaveOutput && !ReadOutput(sink)) return false;
         else if (type == MEError) { LogLine("硬件编码器报告错误事件"); return false; }
     }
@@ -68,7 +94,7 @@ bool HardwareEncoder::Encode(ID3D11Texture2D* bgra, uint64_t timestamp, bool key
     }
     result = encoder_->ProcessInput(0, sample.Get(), 0);
     if (result == MF_E_NOTACCEPTING) { inputCredits_ = 0; return true; }
-    if (FAILED(result)) { LogLine("提交 GPU 编码帧失败：0x%08X", static_cast<unsigned>(result)); return false; }
+    if (FAILED(result)) { LogLine("向硬件编码器提交帧失败：0x%08X", static_cast<unsigned>(result)); return false; }
     --inputCredits_;
     ++pending_;
     lastActivity_ = NowMicros();

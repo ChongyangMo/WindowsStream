@@ -20,13 +20,13 @@ private:
     void Serve(const proxy::Peer& local, proxy::Tasks& requests, bool virtualMachine = false);
     void ServeVmPac(const proxy::Peer& local);
     void Forward(const proxy::Peer& local, proxy::Tasks& requests, const proxy::Request& request);
-    proxy::Peer TakeTunnel(const std::atomic<bool>& requesting);
+    proxy::Channel TakeTunnel(const std::atomic<bool>& requesting);
     proxy::Tasks tasks_;
     std::string token_;
     std::wstring tunnelBind_, ini_;
     std::mutex mutex_;
     std::condition_variable ready_;
-    std::deque<proxy::Peer> idle_;
+    std::deque<proxy::Channel> idle_;
     std::vector<std::weak_ptr<proxy::Socket>> authenticated_;
     proxy::VmAccess vmAccess_;
     proxy::TcpForwards tcpForwards_;

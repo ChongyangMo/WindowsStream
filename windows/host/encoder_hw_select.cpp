@@ -70,6 +70,7 @@ void HardwareEncoder::ResetTransform() {
     sequence_.clear();
     nalLength_ = inputCredits_ = pending_ = 0;
     firstMicros_ = 0;
+    everReceivedInputCredit_ = false;
 }
 
 bool HardwareEncoder::Select(ID3D11Device* device, int width, int height, int targetFps, int bitrateMbps) {

@@ -7,6 +7,8 @@
 
 namespace filedrag {
 namespace {
+constexpr size_t kMaxQueuedTasks = 64;
+
 std::wstring NumberedName(const std::wstring& name, unsigned number) {
     if (!number) return name;
     auto dot = name.find_last_of(L'.');
@@ -80,24 +82,78 @@ struct Receiver::Batch {
 };
 
 Receiver::Receiver(HostChannel& channel) : channel_(channel) {}
-Receiver::~Receiver() = default;
+
+Receiver::~Receiver() {
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+        queue_.clear();
+    }
+    wake_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
 
 bool Receiver::Start() {
     enabled_ = true;
+    worker_ = std::thread(&Receiver::WorkerLoop, this);
     return channel_.Send(MsgFileUploadAvailable, Writer{});
+}
+
+void Receiver::WorkerLoop() {
+    const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    for (;;) {
+        Task task;
+        {
+            std::unique_lock lock(mutex_);
+            wake_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+            if (stopping_) break;
+            task = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        wake_.notify_one();
+        Process(task.type, task.payload);
+    }
+    batch_.reset();
+    if (com) CoUninitialize();
 }
 
 bool Receiver::Handle(uint8_t type, const std::vector<uint8_t>& payload) {
     if (type != MsgFileUploadOffer && type != MsgFileUploadData && type != MsgFileUploadCancel) return false;
     if (!enabled_ || payload.size() < 4) return true;
+    std::unique_lock lock(mutex_);
+    if (stopping_) return true;
+    if (type == MsgFileUploadCancel) {
+        queue_.push_back({type, payload});
+        lock.unlock();
+        wake_.notify_one();
+        return true;
+    }
+    // 队列满时短时背压，不长时间阻塞键鼠输入线程。
+    if (queue_.size() >= kMaxQueuedTasks) {
+        wake_.wait_for(lock, std::chrono::milliseconds(50), [&] { return stopping_ || queue_.size() < kMaxQueuedTasks; });
+        if (stopping_) return true;
+        if (queue_.size() >= kMaxQueuedTasks) {
+            const auto id = ReadU32(payload.data());
+            queue_.clear();
+            lock.unlock();
+            Reply(id, UploadStatus::Failed, 0, ERROR_BUSY);
+            return true;
+        }
+    }
+    queue_.push_back({type, payload});
+    lock.unlock();
+    wake_.notify_one();
+    return true;
+}
+
+void Receiver::Process(uint8_t type, const std::vector<uint8_t>& payload) {
     const auto id = ReadU32(payload.data());
-    if (!id) return true;
+    if (!id) return;
     if (type == MsgFileUploadOffer) Offer(payload, id);
     else if (batch_ && batch_->id == id) {
         if (type == MsgFileUploadData) Write(payload);
         else if (payload.size() == 4) Finish(ERROR_CANCELLED);
     }
-    return true;
 }
 
 void Receiver::Offer(const std::vector<uint8_t>& payload, uint32_t id) {

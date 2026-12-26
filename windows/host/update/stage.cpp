@@ -75,5 +75,16 @@ void MarkHealthy(const std::string& bootId) {
     if (!LoadPackage(ModulePath(), current)) return;
     WritePrivateProfileStringW(L"health", L"sha256", Utf8ToWide(Hex(current.hash.data(), 32)).c_str(), (folder / L"healthy.ini").c_str());
     WritePrivateProfileStringW(L"health", L"pid", std::to_wstring(GetCurrentProcessId()).c_str(), (folder / L"healthy.ini").c_str());
+    // 清理除本次升级之外的历史升级暂存目录，回收磁盘空间。
+    const auto updatesRoot = folder.parent_path();
+    const auto keepName = folder.filename();
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(updatesRoot, error)) {
+        if (error) break;
+        if (entry.is_directory(error) && entry.path().filename() != keepName) {
+            std::error_code removeError;
+            std::filesystem::remove_all(entry.path(), removeError);
+        }
+    }
 }
 }

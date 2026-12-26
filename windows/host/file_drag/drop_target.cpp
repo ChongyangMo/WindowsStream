@@ -63,7 +63,7 @@ std::vector<std::wstring> Capture::Probe(uint32_t id) {
     std::unique_lock lock(mutex_);
     request_ = request;
     if (PostMessageW(window_, kShow, id, 0)) {
-        request->ready.wait_for(lock, std::chrono::milliseconds(500), [&] { return request->done; });
+        request->ready.wait_for(lock, std::chrono::milliseconds(150), [&] { return request->done; });
     }
     request_.reset();
     return std::move(request->paths);

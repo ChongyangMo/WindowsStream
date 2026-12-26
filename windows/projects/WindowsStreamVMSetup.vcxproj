@@ -27,15 +27,15 @@
     <Link><AdditionalDependencies>wininet.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="..\src\common.cpp" />
+    <ClCompile Include="..\shared\common.cpp" />
     <ClCompile Include="..\src\proxy\system_settings.cpp" />
     <ClCompile Include="..\vm_browser\main.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\shared\common.h" />
     <ClInclude Include="..\src\common.h" />
     <ClInclude Include="..\src\proxy\system_settings.h" />
   </ItemGroup>
-
   <ItemGroup>
     <PortableConfig Include="..\config\vm-browser.ini.example"><TargetName>client.ini</TargetName></PortableConfig>
   </ItemGroup>

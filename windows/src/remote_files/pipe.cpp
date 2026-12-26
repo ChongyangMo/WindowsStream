@@ -51,14 +51,14 @@ filedrag::FileHandle CreateServerPipe(const std::wstring& name) {
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) return {};
     SECURITY_ATTRIBUTES attributes{sizeof attributes, descriptor, FALSE};
     const auto pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 4096, 0, &attributes);
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS, 4, 65536, 4096, 0, &attributes);
     LocalFree(descriptor);
     return filedrag::FileHandle(pipe == INVALID_HANDLE_VALUE ? nullptr : pipe);
 }
 
 filedrag::FileHandle OpenServerPipe(const std::wstring& name, DWORD& error) {
     error = ERROR_FILE_NOT_FOUND;
-    if (name.empty() || !WaitNamedPipeW(name.c_str(), 2000)) {
+    if (name.empty() || !WaitNamedPipeW(name.c_str(), 5000)) {
         if (!name.empty()) error = GetLastError();
         return {};
     }

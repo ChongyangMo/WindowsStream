@@ -1,6 +1,7 @@
 #pragma once
 #include "config.h"
 #include "../shared/consent_cipher.h"
+#include <atomic>
 
 // 连接建立方向与控制方向独立：无管理员权限的被控端可以主动连接控制端。
 class HostChannel {
@@ -17,8 +18,8 @@ public:
     static void CloseListener();
 private:
     bool ReadExact(void* data, size_t size);
-    SOCKET socket_ = INVALID_SOCKET;
-    static SOCKET listener_;
+    std::atomic<SOCKET> socket_{INVALID_SOCKET};
+    static std::atomic<SOCKET> listener_;
     std::mutex sendMutex_;
     ConsentCipher consent_;
 };

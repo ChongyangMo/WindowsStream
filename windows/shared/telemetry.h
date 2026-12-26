@@ -1,5 +1,5 @@
 #pragma once
-#include "../src/common.h"
+#include "common.h"
 
 // 缺少采样的阶段使用明确的未知值，不用零耗时替代。
 constexpr uint32_t kUnknownMetric = UINT32_MAX;

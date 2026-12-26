@@ -1,4 +1,4 @@
-function Wait-AdminConsentAgent([string]$EventId) {
+﻿function Wait-AdminConsentAgent([string]$EventId) {
     $eventName = 'Global\WindowsStreamConsent-' + $EventId
     for ($attempt = 0; $attempt -lt 16; $attempt++) {
         try {
@@ -48,6 +48,8 @@ user_sid=$OwnerSid
 event_id=$eventId
 "@
     $null = New-Item -ItemType Directory -Path $root -Force
+    & icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '无法锁定 UAC 中转服务目录权限。' }
     $exe = Join-Path $root 'WindowsStreamHost.exe'
     $ini = Join-Path $root 'host.ini'
     $command = ('"{0}" --consent-service' -f $exe)

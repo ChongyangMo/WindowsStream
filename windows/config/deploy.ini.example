@@ -1,0 +1,21 @@
+[build]
+configuration = Release
+platform = x64
+msbuild =
+
+[local_controller]
+enabled = 1
+launch = 1
+watch_direct_upgrade_seconds = 60
+
+[local_host]
+enabled = 1
+launch = 1
+
+[remote_server]
+enabled = 0
+base_url = http://10.18.32.67:8001/api/devsync
+proxy_url = http://127.0.0.1:1080
+remote_dir = maintenance/windowsstream-host
+restart_on_change = 1
+auth_token =

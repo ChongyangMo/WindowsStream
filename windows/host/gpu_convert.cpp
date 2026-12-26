@@ -1,6 +1,9 @@
 #include "gpu_convert.h"
 
 GpuConverter::~GpuConverter() {
+    outputViews_.clear();
+    inputView_.Reset();
+    lastSource_.Reset();
     if (allocator_) allocator_->UninitializeSampleAllocator();
 }
 
@@ -71,20 +74,32 @@ HRESULT GpuConverter::Convert(ID3D11Texture2D* source, IMFSample** output) {
     if (FAILED(result = sample->GetBufferByIndex(0, &buffer)) || FAILED(result = buffer.As(&dxgi)) ||
         FAILED(result = dxgi->GetResource(IID_PPV_ARGS(&texture))) ||
         FAILED(result = dxgi->GetSubresourceIndex(&subresource))) return result;
-    D3D11_TEXTURE2D_DESC textureDesc{};
-    texture->GetDesc(&textureDesc);
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
-    if (textureDesc.ArraySize > 1) {
-        outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-        outputDesc.Texture2DArray.FirstArraySlice = subresource / textureDesc.MipLevels;
-        outputDesc.Texture2DArray.ArraySize = 1;
-    } else {
-        outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        outputDesc.Texture2D.MipSlice = subresource;
-    }
+
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
-    result = videoDevice_->CreateVideoProcessorOutputView(texture.Get(), enumerator_.Get(), &outputDesc, &outputView);
-    if (FAILED(result)) return result;
+    for (const auto& entry : outputViews_) {
+        if (entry.texture.Get() == texture.Get() && entry.subresource == subresource) {
+            outputView = entry.view;
+            break;
+        }
+    }
+    if (!outputView) {
+        D3D11_TEXTURE2D_DESC textureDesc{};
+        texture->GetDesc(&textureDesc);
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
+        if (textureDesc.ArraySize > 1) {
+            outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+            outputDesc.Texture2DArray.FirstArraySlice = subresource / textureDesc.MipLevels;
+            outputDesc.Texture2DArray.ArraySize = 1;
+        } else {
+            outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            outputDesc.Texture2D.MipSlice = subresource;
+        }
+        result = videoDevice_->CreateVideoProcessorOutputView(texture.Get(), enumerator_.Get(), &outputDesc, &outputView);
+        if (FAILED(result)) return result;
+        if (outputViews_.size() >= 16) outputViews_.clear();
+        outputViews_.push_back({texture, subresource, outputView});
+    }
+
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = inputView_.Get();

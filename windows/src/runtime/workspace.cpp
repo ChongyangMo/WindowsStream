@@ -60,7 +60,7 @@ int RunControllerWorkspace(HINSTANCE instance, int show, ViewerStartup& viewer) 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const auto keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, workspace::Window::Keyboard, GetModuleHandleW(nullptr), 0);
     auto window = new workspace::Window(config);
-    if (!window->Create(show)) { if (keyboard) UnhookWindowsHookEx(keyboard); CoUninitialize(); return 1; }
+    if (!window->Create(show)) { delete window; if (keyboard) UnhookWindowsHookEx(keyboard); CoUninitialize(); return 1; }
     if (!initial.empty()) window->Open({workspace::ReadSetting(initial, L"connection", L"name", L"WindowsStream"), initial,
         workspace::CanonicalPath(initial) == workspace::CanonicalPath(config) && workspace::LoadProfiles(config).front().primary});
     else if (!newConnection) window->Open(workspace::LoadProfiles(config).front());

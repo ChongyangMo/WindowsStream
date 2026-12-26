@@ -10,7 +10,7 @@ void Gesture::Connect(HWND viewer, const std::shared_ptr<Connection>& connection
 
 void Gesture::Disconnect() {
     std::lock_guard lock(mutex_);
-    peer_->Stop();
+    if (peer_) peer_->Stop();
     peer_.reset();
     offer_.reset();
     available_ = false;
@@ -27,10 +27,11 @@ void Gesture::Receive(uint8_t type, std::vector<uint8_t>& data) {
             }
             return;
         }
-        case MsgFileDragData:
-            // 仅网络线程更换 peer_。
-            peer_->Receive(data);
+        case MsgFileDragData: {
+            // 仅网络线程更换 peer_，仍需判空防御异常时序。
+            if (peer_) peer_->Receive(data);
             return;
+        }
         case MsgFileDragOffer: {
             if (data.size() < 4) return;
             const auto id = ReadU32(data.data());

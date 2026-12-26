@@ -1,8 +1,13 @@
 #include "transport.h"
 #include "../net_health.h"
 #include <array>
+#include <cstring>
 
 namespace proxy {
+namespace {
+constexpr uint32_t kMaxTunnelRecord = 256 * 1024;
+}
+
 Peer Tasks::Track(SOCKET socket) {
     if (socket == INVALID_SOCKET) return {};
     auto peer = std::make_shared<Socket>(socket);
@@ -12,6 +17,7 @@ Peer Tasks::Track(SOCKET socket) {
     sockets_.push_back(peer);
     return peer;
 }
+
 bool Tasks::Watch(const Peer& peer) {
     std::lock_guard lock(mutex_);
     if (!running || !peer) return false;
@@ -19,6 +25,7 @@ bool Tasks::Watch(const Peer& peer) {
     sockets_.push_back(peer);
     return true;
 }
+
 bool Tasks::Run(std::function<void()> work) {
     std::lock_guard lock(mutex_);
     if (!running) return false;
@@ -26,7 +33,7 @@ bool Tasks::Run(std::function<void()> work) {
         if (!task.done->load()) return false;
         task.thread.join(); return true;
     });
-    if (tasks_.size() >= 100) return false;
+    if (tasks_.size() >= 256) return false;
     auto done = std::make_shared<std::atomic<bool>>(false);
     tasks_.push_back({std::thread([work = std::move(work), done] {
         try { work(); } catch (...) { LogLine("代理任务异常结束"); }
@@ -34,6 +41,7 @@ bool Tasks::Run(std::function<void()> work) {
     }), done});
     return true;
 }
+
 void Tasks::Stop() {
     std::vector<Task> tasks;
     {
@@ -46,14 +54,15 @@ void Tasks::Stop() {
     std::lock_guard lock(mutex_);
     sockets_.clear();
 }
+
 void Timeout(SOCKET socket, DWORD milliseconds) {
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&milliseconds), sizeof milliseconds);
     setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&milliseconds), sizeof milliseconds);
-    // 空闲反向通道没有数据往来，网线拔插后只能靠短周期保活发现失效并重连。
     net::KeepAlive(socket);
     BOOL enabled = TRUE;
     setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof enabled);
 }
+
 bool Read(SOCKET socket, void* data, size_t size) {
     auto cursor = static_cast<char*>(data);
     while (size) {
@@ -63,6 +72,7 @@ bool Read(SOCKET socket, void* data, size_t size) {
     }
     return true;
 }
+
 bool Send(SOCKET socket, const void* data, size_t size) {
     auto cursor = static_cast<const char*>(data);
     while (size) {
@@ -72,21 +82,53 @@ bool Send(SOCKET socket, const void* data, size_t size) {
     }
     return true;
 }
+
 bool Text(SOCKET socket, const std::string& text) { return Send(socket, text.data(), text.size()); }
+
+bool ReadHttpHeader(SOCKET socket, std::string& header, size_t maxBytes, ULONGLONG deadline) {
+    char buffer[2048];
+    while (header.size() < maxBytes && GetTickCount64() < deadline) {
+        const size_t remaining = maxBytes - header.size();
+        const int want = static_cast<int>(std::min(remaining, sizeof buffer));
+        const int peeked = recv(socket, buffer, want, MSG_PEEK);
+        if (peeked <= 0) return false;
+        const size_t previousSize = header.size();
+        header.append(buffer, static_cast<size_t>(peeked));
+        const size_t searchFrom = previousSize >= 3 ? previousSize - 3 : 0;
+        const size_t end = header.find("\r\n\r\n", searchFrom);
+        if (end != std::string::npos) {
+            const size_t consume = (end + 4) - previousSize;
+            header.resize(end + 4);
+            // 仅校验请求头内部是否含空字节，避免误拦截紧随 \r\n\r\n 后的二进制请求体。
+            if (std::memchr(buffer, '\0', consume)) return false;
+            return Read(socket, buffer, consume);
+        }
+        if (std::memchr(buffer, '\0', static_cast<size_t>(peeked))) return false;
+        if (!Read(socket, buffer, static_cast<size_t>(peeked))) return false;
+    }
+    return false;
+}
+
 bool Ready(SOCKET socket, bool write, unsigned milliseconds) {
     fd_set ready; FD_ZERO(&ready); FD_SET(socket, &ready);
     timeval wait{static_cast<long>(milliseconds / 1000), static_cast<long>(milliseconds % 1000 * 1000)};
     return select(0, write ? nullptr : &ready, write ? &ready : nullptr, nullptr, &wait) > 0;
 }
+
 Peer Listen(Tasks& tasks, const std::wstring& host, uint16_t port, int* error) {
-    SOCKET listener = net::CreateTcpListener(host, port, 32, error);
+    SOCKET listener = net::CreateTcpListener(host, port, 64, error);
     if (listener == INVALID_SOCKET) return {};
     return tasks.Track(listener);
 }
-Peer Connect(Tasks& tasks, const std::wstring& host, uint16_t port, uint8_t& error) {
+
+Peer Connect(Tasks& tasks, const std::wstring& host, uint16_t port, uint8_t& error, const AddressFilter& filter) {
     error = 4;
     const auto deadline = GetTickCount64() + 6000;
     const auto tryConnect = [&](int family, const sockaddr* target, int targetLength) -> Peer {
+        if (filter && !filter(target, targetLength)) {
+            error = 2;  // 规则禁止连接
+            return {};
+        }
         auto peer = tasks.Track(socket(family, SOCK_STREAM, IPPROTO_TCP));
         if (!peer) return {};
         u_long nonblocking = 1; ioctlsocket(peer->value, FIONBIO, &nonblocking);
@@ -118,7 +160,6 @@ Peer Connect(Tasks& tasks, const std::wstring& host, uint16_t port, uint8_t& err
     }
     ADDRINFOEXW hints{}; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
     ADDRINFOEXW* addresses = nullptr;
-    // 域名在实际连接目标的一端解析；代理入口不查询本机 DNS。
     OVERLAPPED lookup{}; lookup.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!lookup.hEvent) return {};
     HANDLE cancel = nullptr;
@@ -128,22 +169,26 @@ Peer Connect(Tasks& tasks, const std::wstring& host, uint16_t port, uint8_t& err
         while (WaitForSingleObject(lookup.hEvent, 200) == WAIT_TIMEOUT) {
             if (!tasks.running || GetTickCount64() >= deadline) { GetAddrInfoExCancel(&cancel); break; }
         }
-        // 取消完成前不能释放 OVERLAPPED 或结果指针。
         WaitForSingleObject(lookup.hEvent, INFINITE);
         resolved = GetAddrInfoExOverlappedResult(&lookup);
     }
     CloseHandle(lookup.hEvent);
     if (resolved) { if (addresses) FreeAddrInfoExW(addresses); return {}; }
     Peer connected;
+    bool anyDenied = false;
     for (auto address = addresses; address && tasks.running && GetTickCount64() < deadline; address = address->ai_next) {
+        if (filter && !filter(address->ai_addr, static_cast<int>(address->ai_addrlen))) {
+            anyDenied = true;
+            continue;
+        }
         connected = tryConnect(address->ai_family, address->ai_addr, static_cast<int>(address->ai_addrlen));
         if (connected) break;
     }
+    if (!connected && anyDenied && error == 4) error = 2;
     FreeAddrInfoExW(addresses);
     return connected;
 }
 
-// 两个有界缓冲区，支持半关闭及慢接收方背压，不为每个方向再创建线程。
 void Relay(Tasks& tasks, SOCKET left, SOCKET right) {
     struct Direction {
         SOCKET from, to;
@@ -181,5 +226,142 @@ void Relay(Tasks& tasks, SOCKET left, SOCKET right) {
             }
         }
     }
+}
+
+bool TunnelSend(Channel& channel, const void* data, size_t size) {
+    if (!channel.Valid()) return false;
+    if (!channel.Encrypted()) return Send(channel.Raw(), data, size);
+    const auto* cursor = static_cast<const uint8_t*>(data);
+    while (size > 0) {
+        const size_t chunk = std::min<size_t>(size, 65536);
+        std::vector<uint8_t> sealed;
+        if (!channel.cipher->SealChunk(cursor, chunk, sealed)) return false;
+        uint8_t hdr[4]{};
+        const uint32_t len = static_cast<uint32_t>(sealed.size());
+        hdr[0] = static_cast<uint8_t>(len);
+        hdr[1] = static_cast<uint8_t>(len >> 8);
+        hdr[2] = static_cast<uint8_t>(len >> 16);
+        hdr[3] = static_cast<uint8_t>(len >> 24);
+        if (!Send(channel.Raw(), hdr, sizeof hdr) || !Send(channel.Raw(), sealed.data(), sealed.size())) return false;
+        cursor += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
+bool TunnelSendEof(Channel& channel) {
+    if (!channel.Valid()) return false;
+    if (!channel.Encrypted()) return shutdown(channel.Raw(), SD_SEND) == 0;
+    const uint8_t zero[4]{};
+    return Send(channel.Raw(), zero, sizeof zero);
+}
+
+bool TunnelReadChunk(Channel& channel, std::vector<uint8_t>& out, bool& eof) {
+    eof = false;
+    out.clear();
+    if (!channel.Valid()) return false;
+    if (!channel.Encrypted()) {
+        out.resize(65536);
+        const int n = recv(channel.Raw(), reinterpret_cast<char*>(out.data()), static_cast<int>(out.size()), 0);
+        if (n == 0) { eof = true; out.clear(); return true; }
+        if (n < 0) { out.clear(); return false; }
+        out.resize(static_cast<size_t>(n));
+        return true;
+    }
+    uint8_t hdr[4]{};
+    if (!Read(channel.Raw(), hdr, sizeof hdr)) return false;
+    const uint32_t len = ReadU32(hdr);
+    if (len == 0) { eof = true; return true; }
+    if (len < kGcmTagSize || len > kMaxTunnelRecord + kGcmTagSize) return false;
+    std::vector<uint8_t> sealed(len);
+    if (!Read(channel.Raw(), sealed.data(), len)) return false;
+    return channel.cipher->OpenChunk(sealed.data(), sealed.size(), out);
+}
+
+bool TunnelRead(Channel& channel, void* data, size_t size) {
+    if (!channel.Valid()) return false;
+    if (!channel.Encrypted()) return Read(channel.Raw(), data, size);
+    auto* out = static_cast<uint8_t*>(data);
+    while (size > 0) {
+        if (channel.readPos < channel.readBuf.size()) {
+            const size_t avail = channel.readBuf.size() - channel.readPos;
+            const size_t take = std::min(avail, size);
+            std::memcpy(out, channel.readBuf.data() + channel.readPos, take);
+            channel.readPos += take;
+            out += take;
+            size -= take;
+            if (channel.readPos == channel.readBuf.size()) {
+                channel.readBuf.clear();
+                channel.readPos = 0;
+            }
+            continue;
+        }
+        bool eof = false;
+        if (!TunnelReadChunk(channel, channel.readBuf, eof) || eof) return false;
+        channel.readPos = 0;
+    }
+    return true;
+}
+
+void RelayTunnel(Tasks& tasks, SOCKET plain, Channel& tunnel) {
+    if (!tunnel.Encrypted()) {
+        Relay(tasks, plain, tunnel.Raw());
+        return;
+    }
+    // 加密隧道流采用双向阻塞转发（先刷出已解密的缓冲），支持精确半关闭与零死锁背压。
+    Timeout(plain, 60000);
+    Timeout(tunnel.Raw(), 60000);
+    if (tunnel.readPos < tunnel.readBuf.size()) {
+        if (!Send(plain, tunnel.readBuf.data() + tunnel.readPos, tunnel.readBuf.size() - tunnel.readPos)) return;
+        tunnel.readBuf.clear();
+        tunnel.readPos = 0;
+    }
+
+    std::atomic<bool> failed{false};
+    std::thread plainToTunnel([&] {
+        std::array<uint8_t, 32768> buf{};
+        while (tasks.running && !failed) {
+            const int n = recv(plain, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+            if (n > 0) {
+                if (!TunnelSend(tunnel, buf.data(), static_cast<size_t>(n))) { failed = true; break; }
+            } else if (n == 0) {
+                TunnelSendEof(tunnel);
+                break;
+            } else {
+                const int err = WSAGetLastError();
+                if (err == WSAETIMEDOUT && tasks.running && !failed) continue;
+                failed = true;
+                break;
+            }
+        }
+        if (failed) {
+            shutdown(tunnel.Raw(), SD_BOTH);
+            shutdown(plain, SD_BOTH);
+        }
+    });
+
+    std::vector<uint8_t> chunk;
+    while (tasks.running && !failed) {
+        bool eof = false;
+        if (!TunnelReadChunk(tunnel, chunk, eof)) {
+            const int err = WSAGetLastError();
+            if (err == WSAETIMEDOUT && tasks.running && !failed) continue;
+            failed = true;
+            break;
+        }
+        if (eof) {
+            shutdown(plain, SD_SEND);
+            break;
+        }
+        if (!chunk.empty() && !Send(plain, chunk.data(), chunk.size())) {
+            failed = true;
+            break;
+        }
+    }
+    if (failed) {
+        shutdown(tunnel.Raw(), SD_BOTH);
+        shutdown(plain, SD_BOTH);
+    }
+    if (plainToTunnel.joinable()) plainToTunnel.join();
 }
 }

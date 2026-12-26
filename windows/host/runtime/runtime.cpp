@@ -32,7 +32,7 @@ void HostRuntime::Start(HWND window, const HostConfig& config, bool background, 
     power_.Start(window_);
     const bool hidden = config_.tray && tray_.Add(window_) && background;
     ShowWindow(window_, hidden ? SW_HIDE : show == SW_HIDE ? SW_SHOWNOACTIVATE : show);
-    if (!config_.elevated) StartScheduledKeepAlive(PortableDir());
+    if (!config_.elevated && config_.watchdog) StartScheduledKeepAlive(PortableDir());
     LogLine("托盘常驻：%s；登录自启 %s，保持唤醒 %s，异常恢复 %s", tray_.Added() ? "已启用" : "未启用",
         config_.elevated ? "沿用普通权限设置" : config_.manageAutoStart ? (config_.autoStart ? "开" : "关") : "由外部管理",
         config_.keepAwake ? "开" : "关", config_.watchdog ? (guardReady ? "开" : "等待重试") : "关");
@@ -47,7 +47,7 @@ void HostRuntime::WatchdogTick() {
 void HostRuntime::Show() { ShowWindow(window_, SW_RESTORE); SetForegroundWindow(window_); }
 void HostRuntime::Status(const std::wstring& status) { status_ = status; tray_.Status(status_); }
 void HostRuntime::RequestExit(const char* reason) {
-    if (!exiting_ && !endingSession_ && exitPassword_.Confirm(window_) && !endingSession_) Exit(reason);
+    if (!exiting_ && !endingSession_ && exitPassword_.Confirm(window_, config_.exitPasswordHash) && !endingSession_) Exit(reason);
 }
 void HostRuntime::Exit(const char* reason) {
     if (exiting_) return;
@@ -85,7 +85,14 @@ bool HostRuntime::Handle(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& re
             if (wParam == SIZE_MINIMIZED && tray_.Added()) { ShowWindow(window_, SW_HIDE); return true; }
             break;
         case kHostShowWindow: Show(); return true;
-        case kHostExitForUpdate: updateHandoff_ = true; Exit("正在升级"); return true;
+        case kHostExitForUpdate:
+            if (!HostUpdateLock(0) && VerifyHostControlAuth(config_.token, GetCurrentProcessId(), wParam, lParam)) {
+                updateHandoff_ = true;
+                Exit("正在升级");
+            } else {
+                LogLine("拒绝未通过鉴权的被控端升级退出请求");
+            }
+            return true;
         case kTrayCallback: {
             const auto event = LOWORD(lParam);
             if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP)
@@ -100,11 +107,16 @@ bool HostRuntime::Handle(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& re
                     else RequestExit("用户主动退出");
                     return true;
                 case 2: RequestExit("用户主动退出"); return true;
-                case kHostExitCommand:
-                    if (HIWORD(wParam) == kHostReplacementNotification && !HostUpdateLock(0))
+                case kHostExitCommand: {
+                    const uint64_t expected = HostControlAuthCookie(config_.token, GetCurrentProcessId());
+                    const bool validCookie = expected && static_cast<uint32_t>(lParam) == static_cast<uint32_t>(expected);
+                    if (HIWORD(wParam) == kHostReplacementNotification && !HostUpdateLock(0) && validCookie)
                         Exit("正在替换被控端");
+                    else if (HIWORD(wParam) == kHostReplacementNotification)
+                        LogLine("拒绝未通过鉴权的被控端替换退出请求");
                     else RequestExit("用户主动退出");
                     return true;
+                }
                 case kTrayShow: Show(); return true;
                 case kHostElevateCommand:
                     if (!config_.elevated && !elevationPending_ && !exiting_ && !endingSession_) {

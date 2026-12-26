@@ -15,6 +15,8 @@ class FrameStream {
 public:
     bool Initialize(const HostConfig& config);
     void Start() { if (hardware_) hardware_->Arm(); }
+    void AdjustBitrate(int bitrateMbps) { if (hardware_) hardware_->SetBitrateMbps(bitrateMbps); }
+    int BitrateMbps() const { return hardware_ ? hardware_->BitrateMbps() : 0; }
     bool Pump(const VideoEncoder::Sink& sink);
     bool Capture(bool keyframe, bool& submitted, const VideoEncoder::Sink& sink);
     int Width() const { return capture_.Width(); }

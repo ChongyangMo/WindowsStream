@@ -78,6 +78,16 @@ DWORD ListDirectory(const std::wstring& directory, Writer& output) {
 }
 }
 
+RemoteFilesHost::~RemoteFilesHost() {
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+        queue_.clear();
+    }
+    wake_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
+
 void RemoteFilesHost::LoadRoots(const std::wstring& ini) {
     std::array<wchar_t, 16384> values{};
     const auto length = GetPrivateProfileSectionW(L"remote_files", values.data(), static_cast<DWORD>(values.size()), ini.c_str());
@@ -102,7 +112,23 @@ void RemoteFilesHost::LoadRoots(const std::wstring& ini) {
 bool RemoteFilesHost::Start(bool allowed, const std::wstring& ini) {
     if (!allowed) return true;
     LoadRoots(ini);
-    return roots_.empty() || channel_.Send(MsgRemoteFilesAvailable, Writer{});
+    if (roots_.empty()) return true;
+    worker_ = std::thread(&RemoteFilesHost::WorkerLoop, this);
+    return channel_.Send(MsgRemoteFilesAvailable, Writer{});
+}
+
+void RemoteFilesHost::WorkerLoop() {
+    for (;;) {
+        std::vector<uint8_t> request;
+        {
+            std::unique_lock lock(mutex_);
+            wake_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+            if (stopping_) break;
+            request = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        Process(request);
+    }
 }
 
 const RemoteFilesHost::Root* RemoteFilesHost::FindRoot(const std::wstring& name) const {
@@ -167,6 +193,27 @@ bool RemoteFilesHost::Handle(uint8_t type, const std::vector<uint8_t>& request) 
     if (type != MsgRemoteFilesRequest) return false;
     if (request.size() < remotefiles::kRequestHeader || request.size() > remotefiles::kRequestHeader + remotefiles::kMaxTarget)
         return true;
+    if (roots_.empty()) {
+        const auto id = ReadU64(request.data());
+        auto response = remotefiles::Result(id, ERROR_ACCESS_DENIED);
+        if (!channel_.Send(MsgRemoteFilesResult, response)) channel_.Shutdown();
+        return true;
+    }
+    std::lock_guard lock(mutex_);
+    if (!stopping_) {
+        if (queue_.size() >= 16) {
+            const auto id = ReadU64(request.data());
+            auto response = remotefiles::Result(id, ERROR_BUSY);
+            if (!channel_.Send(MsgRemoteFilesResult, response)) channel_.Shutdown();
+            return true;
+        }
+        queue_.push_back(request);
+        wake_.notify_one();
+    }
+    return true;
+}
+
+void RemoteFilesHost::Process(const std::vector<uint8_t>& request) {
     const auto id = ReadU64(request.data());
     auto response = remotefiles::Result(id, ERROR_SUCCESS);
     DWORD error = ERROR_ACCESS_DENIED;
@@ -187,5 +234,4 @@ bool RemoteFilesHost::Handle(uint8_t type, const std::vector<uint8_t>& request) 
     }
     if (error) response = remotefiles::Result(id, error);
     if (!channel_.Send(MsgRemoteFilesResult, response)) channel_.Shutdown();
-    return true;
 }

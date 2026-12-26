@@ -1,5 +1,5 @@
 #pragma once
-#include "../src/common.h"
+#include "common.h"
 
 namespace remotefiles {
 enum class Operation : uint8_t { List = 1, Read, Tail };

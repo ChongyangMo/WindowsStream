@@ -13,8 +13,11 @@ private:
     void Handle(SOCKET peer);
     SOCKET Listen(const std::wstring& bind, uint16_t port, std::string& lastError);
     std::atomic<bool> running_{false};
+    std::atomic<int> activeWorkers_{0};
     std::thread thread_;
     std::string token_;
     std::wstring packagePath_;
-    updates::Package package_;
+    std::mutex metaMutex_;
+    updates::PackageMeta meta_;
+    updates::NonceReplayGuard replayGuard_;
 };
